@@ -1050,18 +1050,31 @@ pub fn parse_file_full(path: &Path) -> Result<ParsedFile, ParseError> {
 
 pub fn parse_source_full(source: &str, path: &Path) -> Result<ParsedFile, ParseError> {
     let allocator = Allocator::default();
-    let mut source_type = SourceType::from_path(path).unwrap_or_default();
-    if matches!(
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("js" | "mjs" | "cjs")
-    ) {
-        source_type = source_type.with_jsx(true);
-    }
+    let sfc_extracted: Option<String>;
+    let (effective_source, source_type) = if crate::frameworks::is_sfc_file(path) {
+        let is_ts = crate::frameworks::sfc_uses_typescript(source);
+        sfc_extracted = Some(crate::frameworks::extract_sfc_scripts(source));
+        let st = if is_ts {
+            SourceType::tsx()
+        } else {
+            SourceType::jsx()
+        };
+        (sfc_extracted.as_deref().unwrap_or(""), st)
+    } else {
+        let mut st = SourceType::from_path(path).unwrap_or_default();
+        if matches!(
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("js" | "mjs" | "cjs")
+        ) {
+            st = st.with_jsx(true);
+        }
+        (source, st)
+    };
 
-    let parser = Parser::new(&allocator, source, source_type);
+    let parser = Parser::new(&allocator, effective_source, source_type);
     let result = parser.parse();
 
     if result.fatal_error {

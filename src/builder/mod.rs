@@ -176,6 +176,13 @@ impl GraphBuilder {
             self.apply_file_resolutions(&mut graph, &mut analyzer, &file_rel, resolved_imports);
         }
 
+        crate::frameworks::apply_framework_edges(
+            &self.root,
+            &self.config,
+            &mut graph,
+            &self.resolver,
+        );
+
         Ok(graph)
     }
 
@@ -195,7 +202,14 @@ impl GraphBuilder {
             .get_stale_files(&self.root)
             .into_iter()
             .map(|p| DependencyGraph::normalize_rel_path(&p))
-            .filter(|p| current_set.contains(p))
+            .filter(|p| {
+                current_set.contains(p)
+                    || (graph
+                        .get_file_id(p)
+                        .and_then(|id| graph.get_file_node(id))
+                        .is_some_and(|n| n.kind == NodeKind::Asset)
+                        && self.root.join(p).exists())
+            })
             .collect();
 
         let new_files: Vec<PathBuf> = current_files
@@ -206,7 +220,18 @@ impl GraphBuilder {
 
         let deleted_files: Vec<PathBuf> = existing_set
             .iter()
-            .filter(|f| !current_set.contains(*f))
+            .filter(|f| {
+                if current_set.contains(*f) {
+                    return false;
+                }
+                // Preserve framework-added asset nodes (e.g. .snap, Angular .html) while they still exist on disk.
+                let is_existing_framework_asset = graph
+                    .get_file_id(f)
+                    .and_then(|id| graph.get_file_node(id))
+                    .is_some_and(|n| n.kind == NodeKind::Asset)
+                    && self.root.join(f).exists();
+                !is_existing_framework_asset
+            })
             .cloned()
             .collect();
 
@@ -294,6 +319,8 @@ impl GraphBuilder {
         for (file_rel, resolved_imports) in resolved_files {
             self.apply_file_resolutions(graph, &mut analyzer, &file_rel, resolved_imports);
         }
+
+        crate::frameworks::apply_framework_edges(&self.root, &self.config, graph, &self.resolver);
 
         graph.set_config_hash(self.config_and_tsconfig_hash());
 

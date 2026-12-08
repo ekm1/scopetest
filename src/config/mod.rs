@@ -193,6 +193,8 @@ fn default_extensions() -> Vec<String> {
         ".jsx".to_string(),
         ".mjs".to_string(),
         ".cjs".to_string(),
+        ".vue".to_string(),
+        ".svelte".to_string(),
     ]
 }
 

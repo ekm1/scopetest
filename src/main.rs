@@ -13,8 +13,10 @@ use scopetest::barrel::BarrelAnalyzer;
 use scopetest::builder::GraphBuilder;
 use scopetest::cache::{CacheError, CacheManager};
 use scopetest::config::Config;
+use scopetest::diagnostics::{self, DoctorReport, FileInspection, VerifyReport};
 use scopetest::git::{ChangeSet, GitChangeDetector};
 use scopetest::graph::{DependencyGraph, NodeKind};
+use scopetest::invalidation::evaluate_invalidation;
 use scopetest::output::{OutputFormat, OutputFormatter};
 use scopetest::resolver::PathResolver;
 
@@ -154,6 +156,103 @@ struct WhyArgs {
     format: String,
 }
 
+#[derive(Args, Debug, Clone)]
+struct DoctorArgs {
+    /// Project root directory
+    #[arg(short, long, value_name = "PATH")]
+    root: Option<PathBuf>,
+
+    /// Output format: text or json
+    #[arg(short, long, default_value = "text", value_name = "FMT")]
+    format: String,
+
+    /// Disable cache
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Disable barrel import expansion
+    #[arg(long)]
+    no_barrel_expand: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct InspectArgs {
+    /// File path to inspect in the dependency graph
+    file: PathBuf,
+
+    /// Project root directory
+    #[arg(short, long, value_name = "PATH")]
+    root: Option<PathBuf>,
+
+    /// Output format: text or json
+    #[arg(short, long, default_value = "text", value_name = "FMT")]
+    format: String,
+
+    /// Disable cache
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Disable barrel import expansion
+    #[arg(long)]
+    no_barrel_expand: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct VerifyArgs {
+    /// File containing baseline test output (newline/whitespace paths, JSON array, or Jest/Vitest JSON)
+    #[arg(long, value_name = "PATH", conflicts_with = "baseline_cmd")]
+    baseline_file: Option<PathBuf>,
+
+    /// Shell command whose stdout lists baseline tests
+    #[arg(long, value_name = "CMD", conflicts_with = "baseline_file")]
+    baseline_cmd: Option<String>,
+
+    /// Git reference to compare against (branch, commit, tag)
+    #[arg(short, long, value_name = "REF")]
+    base: Option<String>,
+
+    /// Find changes since this commit (commit..HEAD range)
+    #[arg(long, value_name = "REF", conflicts_with = "base")]
+    since: Option<String>,
+
+    /// Detect only staged git changes
+    #[arg(long, conflicts_with_all = ["base", "since"])]
+    staged: bool,
+
+    /// Explicitly specify changed files instead of querying git
+    #[arg(
+        long,
+        num_args = 1..,
+        value_name = "PATH",
+        conflicts_with_all = ["base", "since", "staged"]
+    )]
+    files: Vec<PathBuf>,
+
+    /// Exclude untracked files from git change detection
+    #[arg(long)]
+    no_untracked: bool,
+
+    /// Project root directory
+    #[arg(short, long, value_name = "PATH")]
+    root: Option<PathBuf>,
+
+    /// Disable cache
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Disable barrel import expansion
+    #[arg(long)]
+    no_barrel_expand: bool,
+
+    /// Ignore type-only imports when propagating affected files
+    #[arg(long)]
+    ignore_type_imports: bool,
+
+    /// Output format: text or json
+    #[arg(short, long, default_value = "text", value_name = "FMT")]
+    format: String,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Find tests affected by changes
@@ -182,6 +281,15 @@ enum Commands {
         #[command(subcommand)]
         action: BarrelAction,
     },
+
+    /// Diagnose workspace, tsconfig, dependency graph, and cache health
+    Doctor(DoctorArgs),
+
+    /// Inspect a file's dependencies, dependents, and reachable tests
+    Inspect(InspectArgs),
+
+    /// Verify predicted affected tests against a baseline test list or command
+    Verify(VerifyArgs),
 }
 
 #[derive(Subcommand)]
@@ -215,12 +323,12 @@ enum ThresholdSpec {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WhyFormat {
+enum TextJsonFormat {
     Text,
     Json,
 }
 
-impl std::str::FromStr for WhyFormat {
+impl std::str::FromStr for TextJsonFormat {
     type Err = String;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
@@ -238,6 +346,18 @@ struct WhyJsonOutput {
     in_graph: bool,
     affected: bool,
     paths: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct InspectNotFoundJson {
+    found: bool,
+    file: String,
+    error: String,
+}
+
+struct EvaluatedInspect {
+    display_path: String,
+    inspection: Option<FileInspection>,
 }
 
 struct PreparedAffected {
@@ -277,6 +397,9 @@ fn main() -> ExitCode {
             timings,
         } => run_build(root, no_barrel_expand, timings),
         Commands::Barrel { action } => run_barrel(action),
+        Commands::Doctor(args) => run_doctor(&args),
+        Commands::Inspect(args) => run_inspect(&args),
+        Commands::Verify(args) => run_verify(&args),
     };
 
     match result {
@@ -301,8 +424,19 @@ fn load_graph(
     verbose: bool,
     timings: bool,
 ) -> Result<(DependencyGraph, HashSet<PathBuf>)> {
-    let start = Instant::now();
     let builder = GraphBuilder::new(root.to_path_buf(), config.clone());
+    load_graph_with_builder(&builder, config, cache, no_cache, verbose, timings)
+}
+
+fn load_graph_with_builder(
+    builder: &GraphBuilder,
+    config: &Config,
+    cache: &CacheManager,
+    no_cache: bool,
+    verbose: bool,
+    timings: bool,
+) -> Result<(DependencyGraph, HashSet<PathBuf>)> {
+    let start = Instant::now();
     let expected_hash = builder.config_and_tsconfig_hash();
 
     if !no_cache && config.cache_enabled {
@@ -534,6 +668,31 @@ fn normalize_relative_to_root(root: &Path, path: &Path) -> PathBuf {
     DependencyGraph::normalize_rel_path(path)
 }
 
+fn detect_git_changes_with_context(
+    root: &Path,
+    config: &Config,
+    base: Option<&str>,
+    since: Option<&str>,
+    staged: bool,
+    include_untracked: bool,
+) -> Result<(ChangeSet, GitChangeDetector, String)> {
+    let git = GitChangeDetector::new(root.to_path_buf())?;
+    if staged {
+        let changes = git.detect_changes_staged()?;
+        Ok((changes, git, "HEAD".to_string()))
+    } else if let Some(since_ref) = since {
+        let changes = git.detect_changes_since(since_ref)?;
+        Ok((changes, git, since_ref.to_string()))
+    } else {
+        let base_ref = base.map_or_else(
+            || git.get_default_base(Some(&config.default_base)),
+            str::to_string,
+        );
+        let changes = git.detect_changes_with_options(&base_ref, include_untracked)?;
+        Ok((changes, git, base_ref))
+    }
+}
+
 fn detect_git_changes(
     root: &Path,
     config: &Config,
@@ -542,18 +701,9 @@ fn detect_git_changes(
     staged: bool,
     include_untracked: bool,
 ) -> Result<ChangeSet> {
-    let git = GitChangeDetector::new(root.to_path_buf())?;
-    if staged {
-        Ok(git.detect_changes_staged()?)
-    } else if let Some(since_ref) = since {
-        Ok(git.detect_changes_since(since_ref)?)
-    } else {
-        let base_ref = base.map_or_else(
-            || git.get_default_base(Some(&config.default_base)),
-            str::to_string,
-        );
-        Ok(git.detect_changes_with_options(&base_ref, include_untracked)?)
-    }
+    let (changes, _, _) =
+        detect_git_changes_with_context(root, config, base, since, staged, include_untracked)?;
+    Ok(changes)
 }
 
 fn is_in_node_modules(path: &Path) -> bool {
@@ -640,9 +790,10 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
     }
     let ignore_type_only = config.ignore_type_imports || args.ignore_type_imports;
     let cache = CacheManager::new(&root);
+    let builder = GraphBuilder::new(root.clone(), config.clone());
 
-    let (graph, deleted_dependents) = load_graph(
-        &root,
+    let (graph, deleted_dependents) = load_graph_with_builder(
+        &builder,
         &config,
         &cache,
         args.no_cache,
@@ -651,7 +802,7 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
     )?;
 
     let changes_start = Instant::now();
-    let changes = if !args.files.is_empty() {
+    let (changes, git_opt, effective_base_ref) = if !args.files.is_empty() {
         let cwd = std::env::current_dir()?;
         let resolved: Vec<PathBuf> = args
             .files
@@ -659,16 +810,17 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
             .cloned()
             .map(|f| resolve_cli_path_for_root(&root, &cwd, f))
             .collect();
-        ChangeSet::from_files(&root, resolved)
+        (ChangeSet::from_files(&root, resolved), None, None)
     } else {
-        detect_git_changes(
+        let (changes, git, base_ref) = detect_git_changes_with_context(
             &root,
             &config,
             args.base.as_deref(),
             args.since.as_deref(),
             args.staged,
             !args.no_untracked,
-        )?
+        )?;
+        (changes, Some(git), Some(base_ref))
     };
 
     if args.verbose {
@@ -684,12 +836,40 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
         eprintln!("[timing] change_detection: {:.2?}", changes_start.elapsed());
     }
 
+    let invalidation_start = Instant::now();
+    let invalidation = evaluate_invalidation(
+        &root,
+        &config,
+        &graph,
+        builder.resolver(),
+        git_opt.as_ref(),
+        &changes,
+        effective_base_ref.as_deref(),
+    );
+    if (invalidation.run_all || invalidation.reason.is_some()) && args.verbose {
+        if let Some(ref reason) = invalidation.reason {
+            eprintln!("Invalidation triggered: {reason}");
+        } else {
+            eprintln!("Invalidation triggered: running all tests");
+        }
+    }
+    if args.timings {
+        eprintln!(
+            "[timing] invalidation: {:.2?}",
+            invalidation_start.elapsed()
+        );
+    }
+
+    let mut extra_affected_files = deleted_dependents;
+    extra_affected_files.extend(invalidation.extra_affected_files);
+
     let find_start = Instant::now();
     let finder = AffectedTestFinder::new(&graph);
     let options = FindOptions {
         ignore_type_only,
-        extra_affected_files: deleted_dependents,
-        ..Default::default()
+        extra_affected_files,
+        run_all: invalidation.run_all,
+        trigger_reason: invalidation.reason,
     };
     let mut result = finder.find_affected_with_options(&changes, &options);
     let (total_tests, total_sources) = finder.get_totals();
@@ -697,7 +877,9 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
         eprintln!("[timing] find_affected: {:.2?}", find_start.elapsed());
     }
 
-    if let Some(spec) = threshold_spec {
+    if !invalidation.run_all
+        && let Some(spec) = threshold_spec
+    {
         let count = if args.sources {
             result.sources.len()
         } else {
@@ -887,6 +1069,23 @@ fn run_shell_command(cmd_str: &str, root: &Path) -> std::io::Result<std::process
     }
 }
 
+fn run_shell_command_capture(cmd_str: &str, root: &Path) -> std::io::Result<std::process::Output> {
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args(["/C", cmd_str])
+            .current_dir(root)
+            .output()
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("sh")
+            .args(["-c", cmd_str])
+            .current_dir(root)
+            .output()
+    }
+}
+
 fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
     match status.code() {
         Some(0) => ExitCode::SUCCESS,
@@ -1022,12 +1221,12 @@ fn evaluate_why(args: &WhyArgs) -> Result<EvaluatedWhy> {
 }
 
 fn run_why(args: &WhyArgs) -> Result<ExitCode> {
-    let output_format: WhyFormat = args.format.parse().map_err(anyhow::Error::msg)?;
+    let output_format: TextJsonFormat = args.format.parse().map_err(anyhow::Error::msg)?;
     let evaluated = evaluate_why(args)?;
 
     match evaluated.result {
         WhyResult::NotInGraph => {
-            if output_format == WhyFormat::Json {
+            if output_format == TextJsonFormat::Json {
                 let json = WhyJsonOutput {
                     test: evaluated.test_display,
                     in_graph: false,
@@ -1044,7 +1243,7 @@ fn run_why(args: &WhyArgs) -> Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
         WhyResult::NotAffected => {
-            if output_format == WhyFormat::Json {
+            if output_format == TextJsonFormat::Json {
                 let json = WhyJsonOutput {
                     test: evaluated.test_display,
                     in_graph: true,
@@ -1070,7 +1269,7 @@ fn run_why(args: &WhyArgs) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         WhyResult::Affected(paths) => {
-            if output_format == WhyFormat::Json {
+            if output_format == TextJsonFormat::Json {
                 let json_paths = paths
                     .iter()
                     .map(|p| {
@@ -1259,6 +1458,183 @@ fn run_barrel(action: BarrelAction) -> Result<ExitCode> {
 
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+fn evaluate_doctor(args: &DoctorArgs) -> Result<DoctorReport> {
+    let root = get_root(args.root.clone());
+    let mut config = Config::load(&root)?;
+    if args.no_barrel_expand {
+        config.expand_barrels = false;
+    }
+    let cache = CacheManager::new(&root);
+    let builder = GraphBuilder::new(root.clone(), config.clone());
+    let (graph, _) =
+        load_graph_with_builder(&builder, &config, &cache, args.no_cache, false, false)?;
+
+    Ok(diagnostics::run_doctor(
+        &root,
+        &config,
+        &graph,
+        builder.resolver(),
+        &cache,
+        builder.config_and_tsconfig_hash(),
+    ))
+}
+
+fn run_doctor(args: &DoctorArgs) -> Result<ExitCode> {
+    let output_format: TextJsonFormat = args.format.parse().map_err(anyhow::Error::msg)?;
+    let report = evaluate_doctor(args)?;
+
+    match output_format {
+        TextJsonFormat::Text => print!("{}", diagnostics::format_doctor_text(&report)),
+        TextJsonFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn evaluate_inspect(args: &InspectArgs) -> Result<EvaluatedInspect> {
+    let root = get_root(args.root.clone());
+    let mut config = Config::load(&root)?;
+    if args.no_barrel_expand {
+        config.expand_barrels = false;
+    }
+    let cache = CacheManager::new(&root);
+    let builder = GraphBuilder::new(root.clone(), config.clone());
+    let (graph, _) =
+        load_graph_with_builder(&builder, &config, &cache, args.no_cache, false, false)?;
+
+    let cwd = std::env::current_dir()?;
+    let target = resolve_cli_path_for_root(&root, &cwd, args.file.clone());
+    let display_path = normalize_relative_to_root(&root, &target)
+        .to_string_lossy()
+        .into_owned();
+    let inspection = diagnostics::inspect_file(&root, &config, &graph, &target);
+
+    Ok(EvaluatedInspect {
+        display_path,
+        inspection,
+    })
+}
+
+fn run_inspect(args: &InspectArgs) -> Result<ExitCode> {
+    let output_format: TextJsonFormat = args.format.parse().map_err(anyhow::Error::msg)?;
+    let evaluated = evaluate_inspect(args)?;
+
+    match evaluated.inspection {
+        Some(inspection) => {
+            match output_format {
+                TextJsonFormat::Text => {
+                    print!("{}", diagnostics::format_inspection_text(&inspection))
+                }
+                TextJsonFormat::Json => println!("{}", serde_json::to_string_pretty(&inspection)?),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        None => {
+            match output_format {
+                TextJsonFormat::Text => {
+                    eprintln!(
+                        "File '{}' was not found in the dependency graph.",
+                        evaluated.display_path
+                    );
+                }
+                TextJsonFormat::Json => {
+                    let error = format!(
+                        "File '{}' was not found in the dependency graph.",
+                        evaluated.display_path
+                    );
+                    let json = InspectNotFoundJson {
+                        found: false,
+                        file: evaluated.display_path,
+                        error,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                }
+            }
+            Ok(ExitCode::FAILURE)
+        }
+    }
+}
+
+fn evaluate_verify(args: &VerifyArgs) -> Result<VerifyReport> {
+    if args.baseline_file.is_none() && args.baseline_cmd.is_none() {
+        bail!("Either --baseline-file or --baseline-cmd must be provided");
+    }
+
+    let affected_args = AffectedArgs {
+        base: args.base.clone(),
+        since: args.since.clone(),
+        staged: args.staged,
+        files: args.files.clone(),
+        no_untracked: args.no_untracked,
+        format: "paths".to_string(),
+        sources: false,
+        no_cache: args.no_cache,
+        root: args.root.clone(),
+        exec: None,
+        fail_fast: false,
+        batch_size: None,
+        threshold: None,
+        no_barrel_expand: args.no_barrel_expand,
+        absolute: false,
+        ignore_type_imports: args.ignore_type_imports,
+        verbose: false,
+        timings: false,
+    };
+    let prepared = prepare_affected(&affected_args)?;
+
+    let baseline_text = if let Some(ref baseline_file) = args.baseline_file {
+        let cwd = std::env::current_dir()?;
+        let resolved_path = resolve_existing_or_root_path(&prepared.root, &cwd, baseline_file);
+        std::fs::read_to_string(&resolved_path).map_err(|e| {
+            anyhow::anyhow!(
+                "Failed to read baseline file '{}': {e}",
+                resolved_path.display()
+            )
+        })?
+    } else if let Some(ref cmd) = args.baseline_cmd {
+        let output = run_shell_command_capture(cmd, &prepared.root)
+            .map_err(|e| anyhow::anyhow!("Failed to execute --baseline-cmd '{cmd}': {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr_trimmed = stderr.trim();
+            if stderr_trimmed.is_empty() {
+                bail!("--baseline-cmd exited with status {}", output.status);
+            }
+            bail!(
+                "--baseline-cmd exited with status {}: {stderr_trimmed}",
+                output.status
+            );
+        }
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    } else {
+        bail!("Either --baseline-file or --baseline-cmd must be provided");
+    };
+
+    let baseline_tests = diagnostics::parse_baseline_tests(&prepared.root, &baseline_text);
+    Ok(diagnostics::verify_against_baseline(
+        &prepared.root,
+        &prepared.display_tests,
+        &baseline_tests,
+        prepared.total_tests,
+    ))
+}
+
+fn run_verify(args: &VerifyArgs) -> Result<ExitCode> {
+    let output_format: TextJsonFormat = args.format.parse().map_err(anyhow::Error::msg)?;
+    let report = evaluate_verify(args)?;
+
+    match output_format {
+        TextJsonFormat::Text => print!("{}", diagnostics::format_verify_text(&report)),
+        TextJsonFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+    }
+
+    if report.passed {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
     }
 }
 
@@ -1770,5 +2146,366 @@ mod tests {
                 has_side_effects: false,
             }]
         );
+    }
+
+    #[test]
+    fn test_cli_parsing_doctor_inspect_verify_and_conflicts() {
+        let doctor_cli = Cli::try_parse_from([
+            "scopetest",
+            "doctor",
+            "-r",
+            "/tmp/project",
+            "-f",
+            "json",
+            "--no-cache",
+            "--no-barrel-expand",
+        ])
+        .unwrap();
+        match doctor_cli.command {
+            Commands::Doctor(args) => {
+                assert_eq!(args.root, Some(PathBuf::from("/tmp/project")));
+                assert_eq!(args.format, "json");
+                assert!(args.no_cache);
+                assert!(args.no_barrel_expand);
+            }
+            _ => panic!("expected Doctor command"),
+        }
+
+        let inspect_cli = Cli::try_parse_from([
+            "scopetest",
+            "inspect",
+            "src/utils.ts",
+            "-r",
+            "/tmp/project",
+            "-f",
+            "json",
+            "--no-cache",
+            "--no-barrel-expand",
+        ])
+        .unwrap();
+        match inspect_cli.command {
+            Commands::Inspect(args) => {
+                assert_eq!(args.file, PathBuf::from("src/utils.ts"));
+                assert_eq!(args.root, Some(PathBuf::from("/tmp/project")));
+                assert_eq!(args.format, "json");
+                assert!(args.no_cache);
+                assert!(args.no_barrel_expand);
+            }
+            _ => panic!("expected Inspect command"),
+        }
+
+        let verify_cli = Cli::try_parse_from([
+            "scopetest",
+            "verify",
+            "--baseline-file",
+            "baseline.json",
+            "--files",
+            "src/a.ts",
+            "src/b.ts",
+            "--no-untracked",
+            "-r",
+            "/tmp/project",
+            "--no-cache",
+            "--no-barrel-expand",
+            "--ignore-type-imports",
+            "-f",
+            "json",
+        ])
+        .unwrap();
+        match verify_cli.command {
+            Commands::Verify(args) => {
+                assert_eq!(args.baseline_file, Some(PathBuf::from("baseline.json")));
+                assert!(args.baseline_cmd.is_none());
+                assert_eq!(
+                    args.files,
+                    vec![PathBuf::from("src/a.ts"), PathBuf::from("src/b.ts")]
+                );
+                assert!(args.no_untracked);
+                assert_eq!(args.root, Some(PathBuf::from("/tmp/project")));
+                assert!(args.no_cache);
+                assert!(args.no_barrel_expand);
+                assert!(args.ignore_type_imports);
+                assert_eq!(args.format, "json");
+            }
+            _ => panic!("expected Verify command"),
+        }
+
+        let verify_cmd_cli = Cli::try_parse_from([
+            "scopetest",
+            "verify",
+            "--baseline-cmd",
+            "echo src/a.spec.ts",
+            "--staged",
+        ])
+        .unwrap();
+        match verify_cmd_cli.command {
+            Commands::Verify(args) => {
+                assert!(args.baseline_file.is_none());
+                assert_eq!(args.baseline_cmd.as_deref(), Some("echo src/a.spec.ts"));
+                assert!(args.staged);
+                assert_eq!(args.format, "text");
+            }
+            _ => panic!("expected Verify command"),
+        }
+
+        // Conflicts on `verify`
+        let err = Cli::try_parse_from([
+            "scopetest",
+            "verify",
+            "--baseline-file",
+            "a.txt",
+            "--baseline-cmd",
+            "echo hi",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        let err = Cli::try_parse_from([
+            "scopetest",
+            "verify",
+            "--baseline-file",
+            "a.txt",
+            "--staged",
+            "--base",
+            "main",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        let err = Cli::try_parse_from([
+            "scopetest",
+            "verify",
+            "--baseline-file",
+            "a.txt",
+            "--since",
+            "HEAD~1",
+            "--base",
+            "main",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        let err = Cli::try_parse_from([
+            "scopetest",
+            "verify",
+            "--baseline-file",
+            "a.txt",
+            "--files",
+            "src/a.ts",
+            "--staged",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn test_prepare_affected_wires_invalidation_global_and_smart_package_json() {
+        let repo = init_git_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","dependencies":{"lodash":"^4.17.20","dayjs":"^1.11.0"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("package-lock.json"), "{}").unwrap();
+        fs::write(
+            root.join("src/use_lodash.ts"),
+            "import _ from 'lodash'; export const f = () => _;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/use_lodash.spec.ts"),
+            "import { f } from './use_lodash'; export const t = f;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/unrelated.spec.ts"),
+            "import dayjs from 'dayjs'; export const d = dayjs;",
+        )
+        .unwrap();
+
+        git_cmd(&root, &["add", "."]);
+        git_cmd(&root, &["commit", "-m", "init"]);
+
+        // 1. Smart package.json dep bump for lodash only -> only use_lodash.spec.ts affected
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","dependencies":{"lodash":"^4.17.21","dayjs":"^1.11.0"}}"#,
+        )
+        .unwrap();
+
+        let git_args = AffectedArgs {
+            base: Some("main".to_string()),
+            since: None,
+            staged: false,
+            files: Vec::new(),
+            no_untracked: false,
+            format: "json".to_string(),
+            sources: false,
+            no_cache: true,
+            root: Some(root.clone()),
+            exec: None,
+            fail_fast: false,
+            batch_size: None,
+            threshold: None,
+            no_barrel_expand: false,
+            absolute: false,
+            ignore_type_imports: false,
+            verbose: false,
+            timings: false,
+        };
+        let prep_dep = prepare_affected(&git_args).unwrap();
+        assert_eq!(
+            prep_dep.display_tests,
+            vec![PathBuf::from("src/use_lodash.spec.ts")]
+        );
+        assert!(
+            prep_dep
+                .trigger_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("lodash"))
+        );
+
+        // 2. Global dependency change via --files -> run_all selects all tests
+        let global_args = AffectedArgs {
+            base: None,
+            files: vec![PathBuf::from("package-lock.json")],
+            ..git_args
+        };
+        let prep_global = prepare_affected(&global_args).unwrap();
+        assert_eq!(
+            prep_global.display_tests,
+            vec![
+                PathBuf::from("src/unrelated.spec.ts"),
+                PathBuf::from("src/use_lodash.spec.ts"),
+            ]
+        );
+        assert!(
+            prep_global
+                .trigger_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Global dependency changed"))
+        );
+    }
+
+    #[test]
+    fn test_doctor_inspect_and_verify_commands() {
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(
+            root.join("src/math.ts"),
+            "export const add = (a: number, b: number) => a + b;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/math.spec.ts"),
+            "import { add } from './math'; export const t = add(1, 2);",
+        )
+        .unwrap();
+        fs::write(root.join("src/other.spec.ts"), "export const ok = true;").unwrap();
+
+        // Doctor
+        let doctor_args = DoctorArgs {
+            root: Some(root.clone()),
+            format: "text".to_string(),
+            no_cache: true,
+            no_barrel_expand: false,
+        };
+        let doc = evaluate_doctor(&doctor_args).unwrap();
+        assert_eq!(doc.total_files, 3);
+        assert_eq!(doc.test_files, 2);
+        assert_eq!(doc.source_files, 1);
+        assert_eq!(doc.cache_status, "missing");
+
+        // Inspect found & missing
+        let inspect_found = InspectArgs {
+            file: PathBuf::from("src/math.ts"),
+            root: Some(root.clone()),
+            format: "json".to_string(),
+            no_cache: true,
+            no_barrel_expand: false,
+        };
+        let eval_found = evaluate_inspect(&inspect_found).unwrap();
+        let inspection = eval_found.inspection.expect("expected math.ts in graph");
+        assert_eq!(inspection.path, PathBuf::from("src/math.ts"));
+        assert_eq!(
+            inspection.reachable_tests,
+            vec![PathBuf::from("src/math.spec.ts")]
+        );
+        assert_eq!(run_inspect(&inspect_found).unwrap(), ExitCode::SUCCESS);
+
+        let inspect_missing = InspectArgs {
+            file: PathBuf::from("src/does_not_exist.ts"),
+            ..inspect_found
+        };
+        assert!(
+            evaluate_inspect(&inspect_missing)
+                .unwrap()
+                .inspection
+                .is_none()
+        );
+        assert_eq!(run_inspect(&inspect_missing).unwrap(), ExitCode::FAILURE);
+
+        // Verify requires either --baseline-file or --baseline-cmd
+        let verify_missing_baseline = VerifyArgs {
+            baseline_file: None,
+            baseline_cmd: None,
+            base: None,
+            since: None,
+            staged: false,
+            files: vec![PathBuf::from("src/math.ts")],
+            no_untracked: false,
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+            ignore_type_imports: false,
+            format: "text".to_string(),
+        };
+        assert!(evaluate_verify(&verify_missing_baseline).is_err());
+
+        // Verify pass with --baseline-file
+        let pass_file = root.join("baseline_pass.txt");
+        fs::write(&pass_file, "src/math.spec.ts\n").unwrap();
+        let verify_pass = VerifyArgs {
+            baseline_file: Some(pass_file),
+            ..verify_missing_baseline.clone()
+        };
+        let pass_report = evaluate_verify(&verify_pass).unwrap();
+        assert!(pass_report.passed);
+        assert!(pass_report.missed_tests.is_empty());
+        assert_eq!(pass_report.total_tests, 2);
+        assert_eq!(run_verify(&verify_pass).unwrap(), ExitCode::SUCCESS);
+
+        // Verify fail with --baseline-file when baseline contains unpredicted test
+        let fail_file = root.join("baseline_fail.txt");
+        fs::write(&fail_file, "src/math.spec.ts\nsrc/other.spec.ts\n").unwrap();
+        let verify_fail = VerifyArgs {
+            baseline_file: Some(fail_file),
+            ..verify_missing_baseline.clone()
+        };
+        let fail_report = evaluate_verify(&verify_fail).unwrap();
+        assert!(!fail_report.passed);
+        assert_eq!(
+            fail_report.missed_tests,
+            vec![PathBuf::from("src/other.spec.ts")]
+        );
+        assert_eq!(run_verify(&verify_fail).unwrap(), ExitCode::FAILURE);
+
+        // Verify pass with --baseline-cmd
+        let verify_cmd = VerifyArgs {
+            baseline_cmd: Some("echo src/math.spec.ts".to_string()),
+            ..verify_missing_baseline
+        };
+        let cmd_report = evaluate_verify(&verify_cmd).unwrap();
+        assert!(cmd_report.passed);
+        assert_eq!(cmd_report.matched_count, 1);
     }
 }
