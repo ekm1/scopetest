@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::Arc;
@@ -6,10 +6,12 @@ use std::time::Instant;
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
+use ignore::WalkBuilder;
 use serde::Serialize;
 
-use scopetest::affected::{AffectedTestFinder, FindOptions, WhyResult};
-use scopetest::barrel::BarrelAnalyzer;
+use scopetest::ChangedSymbols;
+use scopetest::affected::{AffectedTestFinder, FindOptions, WhyResult, compute_changed_symbols};
+use scopetest::barrel::{BarrelAnalyzer, BarrelRewriter, BarrelViolation, RewriteResult};
 use scopetest::builder::GraphBuilder;
 use scopetest::cache::{CacheError, CacheManager};
 use scopetest::config::Config;
@@ -104,6 +106,10 @@ struct AffectedArgs {
     /// Ignore type-only imports when propagating affected files
     #[arg(long)]
     ignore_type_imports: bool,
+
+    /// Enable intra-file symbol-level change analysis
+    #[arg(long)]
+    symbol_level: bool,
 
     /// Print verbose diagnostics to stderr
     #[arg(long)]
@@ -248,6 +254,10 @@ struct VerifyArgs {
     #[arg(long)]
     ignore_type_imports: bool,
 
+    /// Enable intra-file symbol-level change analysis
+    #[arg(long)]
+    symbol_level: bool,
+
     /// Output format: text or json
     #[arg(short, long, default_value = "text", value_name = "FMT")]
     format: String,
@@ -313,6 +323,51 @@ enum BarrelAction {
         /// Project root directory
         #[arg(short, long, value_name = "PATH")]
         root: Option<PathBuf>,
+    },
+
+    /// Rewrite barrel imports to direct imports
+    Rewrite {
+        /// File or directory to rewrite (defaults to project root)
+        path: Option<PathBuf>,
+
+        /// Project root directory
+        #[arg(short, long, value_name = "PATH")]
+        root: Option<PathBuf>,
+
+        /// Apply rewrites to files on disk
+        #[arg(long, conflicts_with = "dry_run")]
+        write: bool,
+
+        /// Preview rewrites without modifying files (default when --write is omitted)
+        #[arg(long, conflicts_with = "write")]
+        dry_run: bool,
+
+        /// Output format: text or json
+        #[arg(short, long, default_value = "text", value_name = "FMT")]
+        format: String,
+    },
+
+    /// Check barrel files for excessive re-export fanout
+    Check {
+        /// Directory to search (defaults to project root)
+        #[arg(short, long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+
+        /// Project root directory
+        #[arg(short, long, value_name = "PATH")]
+        root: Option<PathBuf>,
+
+        /// Maximum allowed re-exports per barrel file
+        #[arg(long, default_value_t = 10, value_name = "N")]
+        max_fanout: usize,
+
+        /// Disable cache
+        #[arg(long)]
+        no_cache: bool,
+
+        /// Output format: text or json
+        #[arg(short, long, default_value = "text", value_name = "FMT")]
+        format: String,
     },
 }
 
@@ -732,11 +787,13 @@ fn compute_top_drivers(
     finder: &AffectedTestFinder<'_>,
     changes: &ChangeSet,
     ignore_type_only: bool,
+    changed_symbols: &HashMap<PathBuf, ChangedSymbols>,
     root: &Path,
     absolute: bool,
 ) -> Vec<(PathBuf, usize)> {
     let opts = FindOptions {
         ignore_type_only,
+        changed_symbols: changed_symbols.clone(),
         ..Default::default()
     };
     let mut seen = HashSet::new();
@@ -863,6 +920,24 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
     let mut extra_affected_files = deleted_dependents;
     extra_affected_files.extend(invalidation.extra_affected_files);
 
+    let use_symbol_level = config.symbol_level || args.symbol_level;
+    let changed_symbols = if use_symbol_level
+        && !invalidation.run_all
+        && let (Some(git), Some(base_ref)) = (git_opt.as_ref(), effective_base_ref.as_deref())
+    {
+        let sym_start = Instant::now();
+        let syms = compute_changed_symbols(&root, git, base_ref, &changes);
+        if args.verbose {
+            eprintln!("Symbol-level analysis: {} files analyzed", syms.len());
+        }
+        if args.timings {
+            eprintln!("[timing] symbol_analysis: {:.2?}", sym_start.elapsed());
+        }
+        syms
+    } else {
+        HashMap::new()
+    };
+
     let find_start = Instant::now();
     let finder = AffectedTestFinder::new(&graph);
     let options = FindOptions {
@@ -870,6 +945,7 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
         extra_affected_files,
         run_all: invalidation.run_all,
         trigger_reason: invalidation.reason,
+        changed_symbols,
     };
     let mut result = finder.find_affected_with_options(&changes, &options);
     let (total_tests, total_sources) = finder.get_totals();
@@ -927,7 +1003,14 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
     let display_tests = format_paths_for_output(&result.tests, &root, args.absolute);
     let display_sources = format_paths_for_output(&result.sources, &root, args.absolute);
     let top_drivers = if output_format == OutputFormat::Markdown && args.exec.is_none() {
-        compute_top_drivers(&finder, &changes, ignore_type_only, &root, args.absolute)
+        compute_top_drivers(
+            &finder,
+            &changes,
+            ignore_type_only,
+            &options.changed_symbols,
+            &root,
+            args.absolute,
+        )
     } else {
         Vec::new()
     };
@@ -1384,6 +1467,154 @@ fn find_barrels_with_reexports(
     Ok((search_dir, entries))
 }
 
+fn collect_rewrite_candidates(root: &Path, target: &Path, config: &Config) -> Result<Vec<PathBuf>> {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canonical_target = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    if canonical_target.is_file() {
+        return Ok(vec![canonical_target]);
+    }
+
+    let walk_root = canonical_root.clone();
+    let filter_config = config.clone();
+    let walker = WalkBuilder::new(&canonical_target)
+        .hidden(true)
+        .git_ignore(true)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if is_dir
+                && let Some(name) = entry.file_name().to_str()
+                && matches!(
+                    name,
+                    "node_modules" | "dist" | "build" | ".git" | "coverage" | ".scopetest"
+                )
+            {
+                return false;
+            }
+
+            let rel = entry
+                .path()
+                .strip_prefix(&walk_root)
+                .unwrap_or(entry.path());
+            let norm_rel = DependencyGraph::normalize_rel_path(rel);
+            if filter_config.should_ignore(&norm_rel) {
+                return false;
+            }
+
+            if is_dir && filter_config.should_ignore(&norm_rel.join("__scopetest_dir_probe__")) {
+                return false;
+            }
+
+            true
+        })
+        .build();
+
+    let mut files = Vec::new();
+    for entry in walker {
+        let entry = entry.map_err(|e| anyhow::anyhow!("Failed to walk directory: {e}"))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let rel = path.strip_prefix(&canonical_root).unwrap_or(path);
+        let norm_rel = DependencyGraph::normalize_rel_path(rel);
+        if !config.is_supported_extension(&norm_rel) || config.should_ignore(&norm_rel) {
+            continue;
+        }
+        files.push(path.to_path_buf());
+    }
+
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+fn evaluate_barrel_rewrite(
+    root: &Path,
+    path: Option<&Path>,
+    write: bool,
+) -> Result<Vec<RewriteResult>> {
+    let config = Config::load(root)?;
+    let target = match path {
+        Some(p) => {
+            let cwd = std::env::current_dir()?;
+            resolve_existing_or_root_path(root, &cwd, p)
+        }
+        None => root.to_path_buf(),
+    };
+    if !target.exists() {
+        bail!("Target path not found: {}", target.display());
+    }
+
+    let resolver = Arc::new(PathResolver::with_extensions(
+        root.to_path_buf(),
+        config.extensions.clone(),
+        config.asset_extensions.clone(),
+    ));
+    let mut analyzer =
+        BarrelAnalyzer::with_resolver(Arc::clone(&resolver), config.barrel_filenames.clone());
+
+    let candidates = collect_rewrite_candidates(root, &target, &config)?;
+    let mut results = Vec::new();
+
+    for abs_path in candidates {
+        let source = std::fs::read_to_string(&abs_path)
+            .map_err(|e| anyhow::anyhow!("Failed to read '{}': {e}", abs_path.display()))?;
+        let rel_path = DependencyGraph::normalize_rel_path(&resolver.to_relative(&abs_path));
+        let result =
+            BarrelRewriter::rewrite_file(&rel_path, &source, root, &resolver, &mut analyzer);
+        if result.has_changes() {
+            if write {
+                std::fs::write(&abs_path, &result.rewritten).map_err(|e| {
+                    anyhow::anyhow!("Failed to write '{}': {e}", abs_path.display())
+                })?;
+            }
+            results.push(result);
+        }
+    }
+
+    Ok(results)
+}
+
+fn evaluate_barrel_check(
+    root: &Path,
+    dir: Option<&Path>,
+    max_fanout: usize,
+    no_cache: bool,
+) -> Result<Vec<BarrelViolation>> {
+    let config = Config::load(root)?;
+    let search_dir = match dir {
+        Some(d) => {
+            let cwd = std::env::current_dir()?;
+            resolve_existing_or_root_path(root, &cwd, d)
+        }
+        None => root.to_path_buf(),
+    };
+    if !search_dir.exists() {
+        bail!("Directory not found: {}", search_dir.display());
+    }
+
+    let cache = CacheManager::new(root);
+    let builder = GraphBuilder::new(root.to_path_buf(), config.clone());
+    let (graph, _) = load_graph_with_builder(&builder, &config, &cache, no_cache, false, false)?;
+    let mut analyzer = BarrelAnalyzer::with_resolver(
+        Arc::clone(builder.resolver()),
+        config.barrel_filenames.clone(),
+    );
+
+    Ok(BarrelRewriter::check_barrels(
+        &search_dir,
+        &config,
+        &graph,
+        builder.resolver(),
+        &mut analyzer,
+        max_fanout,
+    ))
+}
+
 fn run_barrel(action: BarrelAction) -> Result<ExitCode> {
     match action {
         BarrelAction::Analyze { file, root } => {
@@ -1457,6 +1688,90 @@ fn run_barrel(action: BarrelAction) -> Result<ExitCode> {
             }
 
             Ok(ExitCode::SUCCESS)
+        }
+
+        BarrelAction::Rewrite {
+            path,
+            root,
+            write,
+            dry_run: _,
+            format,
+        } => {
+            let output_format: TextJsonFormat = format.parse().map_err(anyhow::Error::msg)?;
+            let root = get_root(root);
+            let results = evaluate_barrel_rewrite(&root, path.as_deref(), write)?;
+
+            match output_format {
+                TextJsonFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&results)?);
+                }
+                TextJsonFormat::Text => {
+                    if results.is_empty() {
+                        println!("No barrel imports to rewrite.");
+                    } else {
+                        let mode_label = if write { "written" } else { "dry-run" };
+                        let total_imports: usize = results.iter().map(|r| r.changes.len()).sum();
+                        println!(
+                            "[{mode_label}] Rewrote {total_imports} barrel import(s) across {} file(s):\n",
+                            results.len()
+                        );
+                        for result in &results {
+                            println!("  {} [{mode_label}]", result.file_path.display());
+                            for change in &result.changes {
+                                println!("    - {}", change.original_import);
+                                for rewritten in &change.rewritten_imports {
+                                    println!("    + {rewritten}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(ExitCode::SUCCESS)
+        }
+
+        BarrelAction::Check {
+            dir,
+            root,
+            max_fanout,
+            no_cache,
+            format,
+        } => {
+            let output_format: TextJsonFormat = format.parse().map_err(anyhow::Error::msg)?;
+            let root = get_root(root);
+            let violations = evaluate_barrel_check(&root, dir.as_deref(), max_fanout, no_cache)?;
+
+            match output_format {
+                TextJsonFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&violations)?);
+                }
+                TextJsonFormat::Text => {
+                    if violations.is_empty() {
+                        println!("No barrel fanout violations found (max fanout: {max_fanout}).");
+                    } else {
+                        println!(
+                            "Found {} barrel fanout violation(s) (max fanout: {max_fanout}):\n",
+                            violations.len()
+                        );
+                        for v in &violations {
+                            println!(
+                                "  {} ({} re-exports > {} max, {} importer(s))",
+                                v.barrel_path.display(),
+                                v.reexport_count,
+                                v.max_fanout,
+                                v.importer_count
+                            );
+                        }
+                    }
+                }
+            }
+
+            if violations.is_empty() {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::FAILURE)
+            }
         }
     }
 }
@@ -1580,6 +1895,7 @@ fn evaluate_verify(args: &VerifyArgs) -> Result<VerifyReport> {
         no_barrel_expand: args.no_barrel_expand,
         absolute: false,
         ignore_type_imports: args.ignore_type_imports,
+        symbol_level: args.symbol_level,
         verbose: false,
         timings: false,
     };
@@ -1984,6 +2300,7 @@ mod tests {
             no_barrel_expand: false,
             absolute: false,
             ignore_type_imports: false,
+            symbol_level: false,
             verbose: false,
             timings: false,
         };
@@ -2357,6 +2674,7 @@ mod tests {
             no_barrel_expand: false,
             absolute: false,
             ignore_type_imports: false,
+            symbol_level: false,
             verbose: false,
             timings: false,
         };
@@ -2467,6 +2785,7 @@ mod tests {
             no_cache: true,
             no_barrel_expand: false,
             ignore_type_imports: false,
+            symbol_level: false,
             format: "text".to_string(),
         };
         assert!(evaluate_verify(&verify_missing_baseline).is_err());
@@ -2507,5 +2826,243 @@ mod tests {
         let cmd_report = evaluate_verify(&verify_cmd).unwrap();
         assert!(cmd_report.passed);
         assert_eq!(cmd_report.matched_count, 1);
+    }
+
+    #[test]
+    fn test_cli_parsing_symbol_level_and_barrel_rewrite_check() {
+        // `affected --symbol-level`
+        let affected_cli =
+            Cli::try_parse_from(["scopetest", "affected", "--symbol-level", "--staged"]).unwrap();
+        match affected_cli.command {
+            Commands::Affected(args) => {
+                assert!(args.symbol_level);
+                assert!(args.staged);
+            }
+            _ => panic!("expected Affected command"),
+        }
+
+        // `verify --symbol-level`
+        let verify_cli = Cli::try_parse_from([
+            "scopetest",
+            "verify",
+            "--baseline-file",
+            "baseline.txt",
+            "--symbol-level",
+        ])
+        .unwrap();
+        match verify_cli.command {
+            Commands::Verify(args) => {
+                assert!(args.symbol_level);
+            }
+            _ => panic!("expected Verify command"),
+        }
+
+        // `barrel rewrite` defaults
+        let rewrite_default = Cli::try_parse_from(["scopetest", "barrel", "rewrite"]).unwrap();
+        match rewrite_default.command {
+            Commands::Barrel {
+                action:
+                    BarrelAction::Rewrite {
+                        path,
+                        root,
+                        write,
+                        dry_run,
+                        format,
+                    },
+            } => {
+                assert!(path.is_none());
+                assert!(root.is_none());
+                assert!(!write);
+                assert!(!dry_run);
+                assert_eq!(format, "text");
+            }
+            _ => panic!("expected Barrel Rewrite command"),
+        }
+
+        // `barrel rewrite` with options
+        let rewrite_write = Cli::try_parse_from([
+            "scopetest",
+            "barrel",
+            "rewrite",
+            "src/App.tsx",
+            "-r",
+            "/tmp/project",
+            "--write",
+            "-f",
+            "json",
+        ])
+        .unwrap();
+        match rewrite_write.command {
+            Commands::Barrel {
+                action:
+                    BarrelAction::Rewrite {
+                        path,
+                        root,
+                        write,
+                        dry_run,
+                        format,
+                    },
+            } => {
+                assert_eq!(path, Some(PathBuf::from("src/App.tsx")));
+                assert_eq!(root, Some(PathBuf::from("/tmp/project")));
+                assert!(write);
+                assert!(!dry_run);
+                assert_eq!(format, "json");
+            }
+            _ => panic!("expected Barrel Rewrite command"),
+        }
+
+        // `barrel rewrite --dry-run`
+        let rewrite_dry =
+            Cli::try_parse_from(["scopetest", "barrel", "rewrite", "--dry-run"]).unwrap();
+        match rewrite_dry.command {
+            Commands::Barrel {
+                action: BarrelAction::Rewrite { write, dry_run, .. },
+            } => {
+                assert!(!write);
+                assert!(dry_run);
+            }
+            _ => panic!("expected Barrel Rewrite command"),
+        }
+
+        // Conflict: `--write` and `--dry-run`
+        let err = Cli::try_parse_from(["scopetest", "barrel", "rewrite", "--write", "--dry-run"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        // `barrel check` defaults
+        let check_default = Cli::try_parse_from(["scopetest", "barrel", "check"]).unwrap();
+        match check_default.command {
+            Commands::Barrel {
+                action:
+                    BarrelAction::Check {
+                        dir,
+                        root,
+                        max_fanout,
+                        no_cache,
+                        format,
+                    },
+            } => {
+                assert!(dir.is_none());
+                assert!(root.is_none());
+                assert_eq!(max_fanout, 10);
+                assert!(!no_cache);
+                assert_eq!(format, "text");
+            }
+            _ => panic!("expected Barrel Check command"),
+        }
+
+        // `barrel check` with custom flags
+        let check_custom = Cli::try_parse_from([
+            "scopetest",
+            "barrel",
+            "check",
+            "-d",
+            "src/components",
+            "-r",
+            "/tmp/project",
+            "--max-fanout",
+            "5",
+            "--no-cache",
+            "-f",
+            "json",
+        ])
+        .unwrap();
+        match check_custom.command {
+            Commands::Barrel {
+                action:
+                    BarrelAction::Check {
+                        dir,
+                        root,
+                        max_fanout,
+                        no_cache,
+                        format,
+                    },
+            } => {
+                assert_eq!(dir, Some(PathBuf::from("src/components")));
+                assert_eq!(root, Some(PathBuf::from("/tmp/project")));
+                assert_eq!(max_fanout, 5);
+                assert!(no_cache);
+                assert_eq!(format, "json");
+            }
+            _ => panic!("expected Barrel Check command"),
+        }
+    }
+
+    #[test]
+    fn test_barrel_rewrite_and_check_execution() {
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(root.join("src/components")).unwrap();
+
+        fs::write(
+            root.join("src/components/Button.tsx"),
+            "export const Button = () => null;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/components/Input.tsx"),
+            "export const Input = () => null;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/components/index.ts"),
+            "export { Button } from './Button';\nexport { Input } from './Input';\n",
+        )
+        .unwrap();
+        let app_path = root.join("src/App.tsx");
+        let app_original =
+            "import { Button, Input } from './components';\nexport const x = [Button, Input];\n";
+        fs::write(&app_path, app_original).unwrap();
+
+        // Dry-run rewrite previews changes without modifying disk
+        let dry_results = evaluate_barrel_rewrite(&root, None, false).unwrap();
+        assert_eq!(dry_results.len(), 1);
+        assert_eq!(dry_results[0].file_path, PathBuf::from("src/App.tsx"));
+        assert_eq!(fs::read_to_string(&app_path).unwrap(), app_original);
+
+        // Check fails when max_fanout < reexport_count (2 > 1)
+        let violations = evaluate_barrel_check(&root, None, 1, true).unwrap();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(
+            violations[0].barrel_path,
+            PathBuf::from("src/components/index.ts")
+        );
+        assert_eq!(violations[0].reexport_count, 2);
+        assert_eq!(violations[0].importer_count, 1);
+
+        let check_fail = run_barrel(BarrelAction::Check {
+            dir: None,
+            root: Some(root.clone()),
+            max_fanout: 1,
+            no_cache: true,
+            format: "json".to_string(),
+        })
+        .unwrap();
+        assert_eq!(check_fail, ExitCode::FAILURE);
+
+        // Check passes when max_fanout >= reexport_count (2 <= 2)
+        let check_pass = run_barrel(BarrelAction::Check {
+            dir: None,
+            root: Some(root.clone()),
+            max_fanout: 2,
+            no_cache: true,
+            format: "text".to_string(),
+        })
+        .unwrap();
+        assert_eq!(check_pass, ExitCode::SUCCESS);
+
+        // Write mode applies rewrites on disk
+        let write_results =
+            evaluate_barrel_rewrite(&root, Some(Path::new("src/App.tsx")), true).unwrap();
+        assert_eq!(write_results.len(), 1);
+        let rewritten_on_disk = fs::read_to_string(&app_path).unwrap();
+        assert!(rewritten_on_disk.contains("from './components/Button'"));
+        assert!(rewritten_on_disk.contains("from './components/Input'"));
+
+        // Second rewrite run finds no remaining barrel imports
+        let second_results = evaluate_barrel_rewrite(&root, None, false).unwrap();
+        assert!(second_results.is_empty());
     }
 }

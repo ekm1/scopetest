@@ -11,13 +11,17 @@ pub mod invalidation;
 pub mod output;
 pub mod parser;
 pub mod resolver;
+pub mod symbol;
 
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
 
 pub use affected::{AffectedResult, AffectedTestFinder, DependencyPath, FindOptions, WhyResult};
-pub use barrel::{BarrelAnalyzer, BarrelInfo, ExportSource};
+pub use barrel::{
+    BarrelAnalyzer, BarrelInfo, BarrelRewriter, BarrelViolation, ExportSource, ImportRewrite,
+    RewriteResult,
+};
 pub use builder::{BuildError, GraphBuilder, IncrementalUpdate};
 pub use config::Config;
 pub use diagnostics::{
@@ -33,3 +37,4 @@ pub use graph::{
 pub use invalidation::{InvalidationResult, evaluate_invalidation};
 pub use parser::{FileExports, ImportInfo, ImportType, ParsedFile};
 pub use resolver::{PathResolver, ResolveOutcome};
+pub use symbol::{ChangedSymbols, diff_exported_symbols};
