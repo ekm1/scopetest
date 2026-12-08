@@ -1,3 +1,3 @@
 mod analyzer;
 
-pub use analyzer::{BarrelAnalyzer, BarrelCache, ExportSource};
+pub use analyzer::{BarrelAnalyzer, BarrelCache, BarrelInfo, ExportSource};

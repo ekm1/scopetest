@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
-    branches: [main]
+    branches: [main, master]
 
 env:
   CARGO_TERM_COLOR: always
@@ -14,10 +14,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Setup Rust
-        uses: dtolnay/rust-action@stable
-        
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -27,28 +29,37 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Run tests
-        run: cargo test --lib
-        
+        run: cargo test
+
       - name: Check formatting
         run: cargo fmt --check
-        
+
       - name: Run clippy
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
   build:
     needs: test
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             npm-pkg: linux-x64-gnu
           - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            npm-pkg: linux-x64-musl
+          - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             npm-pkg: linux-arm64-gnu
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            npm-pkg: linux-arm64-musl
           - os: macos-latest
             target: x86_64-apple-darwin
             npm-pkg: darwin-x64
@@ -57,28 +68,45 @@ jobs:
             npm-pkg: darwin-arm64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            npm-pkg: win32-x64-msvc
+            npm-pkg: win32-x64
 
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      
+
       - name: Setup Rust
-        uses: dtolnay/rust-action@stable
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-          
-      - name: Install cross-compilation tools (Linux ARM64)
+
+      - name: Install musl tools (Linux x64 musl)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install cross-compilation tools (Linux ARM64 GNU)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu
-          
+
+      # musl-tools on x86_64 Ubuntu only provides x86_64 musl-gcc, and gcc-aarch64-linux-gnu
+      # targets glibc (affecting C builds such as blake3 NEON intrinsics and static musl crt).
+      # Use a real aarch64-linux-musl-gcc toolchain which also exports CC/LINKER env vars.
+      - name: Setup cross toolchain (Linux ARM64 musl)
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: ${{ matrix.target }}
+
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
         env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

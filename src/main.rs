@@ -1,15 +1,27 @@
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
-use clap::{Parser, Subcommand};
-use anyhow::Result;
+use std::sync::Arc;
+use std::time::Instant;
 
-use scopetest::config::Config;
+use anyhow::{Result, bail};
+use clap::{Args, Parser, Subcommand};
+use serde::Serialize;
+
+use scopetest::affected::{AffectedTestFinder, FindOptions, WhyResult};
+use scopetest::barrel::BarrelAnalyzer;
 use scopetest::builder::GraphBuilder;
-use scopetest::cache::CacheManager;
-use scopetest::git::GitChangeDetector;
-use scopetest::affected::AffectedTestFinder;
+use scopetest::cache::{CacheError, CacheManager};
+use scopetest::config::Config;
+use scopetest::git::{ChangeSet, GitChangeDetector};
+use scopetest::graph::{DependencyGraph, NodeKind};
 use scopetest::output::{OutputFormat, OutputFormatter};
-use scopetest::barrel::{BarrelAnalyzer};
+use scopetest::resolver::PathResolver;
+
+#[cfg(windows)]
+const MAX_CMD_LEN: usize = 6_000;
+#[cfg(not(windows))]
+const MAX_CMD_LEN: usize = 32_000;
 
 #[derive(Parser)]
 #[command(name = "scopetest")]
@@ -20,82 +32,149 @@ struct Cli {
     command: Commands,
 }
 
+#[derive(Args, Debug, Clone)]
+struct AffectedArgs {
+    /// Git reference to compare against (branch, commit, tag)
+    #[arg(short, long, value_name = "REF")]
+    base: Option<String>,
+
+    /// Find changes since this commit (commit..HEAD range)
+    #[arg(long, value_name = "REF", conflicts_with = "base")]
+    since: Option<String>,
+
+    /// Detect only staged git changes
+    #[arg(long, conflicts_with_all = ["base", "since"])]
+    staged: bool,
+
+    /// Explicitly specify changed files instead of querying git
+    #[arg(
+        long,
+        num_args = 1..,
+        value_name = "PATH",
+        conflicts_with_all = ["base", "since", "staged"]
+    )]
+    files: Vec<PathBuf>,
+
+    /// Exclude untracked files from git change detection
+    #[arg(long)]
+    no_untracked: bool,
+
+    /// Output format: paths (jest, vitest), list, json, markdown (md)
+    #[arg(short, long, default_value = "paths", value_name = "FMT")]
+    format: String,
+
+    /// Output affected source files instead of tests
+    #[arg(long)]
+    sources: bool,
+
+    /// Disable cache
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Project root directory
+    #[arg(short, long, value_name = "PATH")]
+    root: Option<PathBuf>,
+
+    /// Execute command with {} replaced by affected files
+    #[arg(short = 'x', long, value_name = "CMD")]
+    exec: Option<String>,
+
+    /// Stop on first failure (only with --exec)
+    #[arg(long)]
+    fail_fast: bool,
+
+    /// Maximum number of affected files per --exec invocation
+    #[arg(long, value_name = "N")]
+    batch_size: Option<usize>,
+
+    /// If affected files exceed threshold (count e.g. "100" or percentage e.g. "50%"), select all
+    #[arg(long, value_name = "VALUE")]
+    threshold: Option<String>,
+
+    /// Disable barrel import expansion (use barrel file as dependency instead of actual sources)
+    #[arg(long)]
+    no_barrel_expand: bool,
+
+    /// Output absolute file paths instead of project-root-relative paths
+    #[arg(long)]
+    absolute: bool,
+
+    /// Ignore type-only imports when propagating affected files
+    #[arg(long)]
+    ignore_type_imports: bool,
+
+    /// Print verbose diagnostics to stderr
+    #[arg(long)]
+    verbose: bool,
+
+    /// Print phase timings to stderr
+    #[arg(long)]
+    timings: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct WhyArgs {
+    /// The test file to explain
+    test: PathBuf,
+
+    /// Git reference to compare against (branch, commit, tag)
+    #[arg(short, long, value_name = "REF")]
+    base: Option<String>,
+
+    /// Find changes since this commit (commit..HEAD range)
+    #[arg(long, value_name = "REF", conflicts_with = "base")]
+    since: Option<String>,
+
+    /// Detect only staged git changes
+    #[arg(long, conflicts_with_all = ["base", "since"])]
+    staged: bool,
+
+    /// Project root directory
+    #[arg(short, long, value_name = "PATH")]
+    root: Option<PathBuf>,
+
+    /// Disable cache
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Disable barrel import expansion (use barrel file as dependency instead of actual sources)
+    #[arg(long)]
+    no_barrel_expand: bool,
+
+    /// Ignore type-only imports when tracing dependency paths
+    #[arg(long)]
+    ignore_type_imports: bool,
+
+    /// Show all paths, not just the shortest
+    #[arg(long)]
+    all: bool,
+
+    /// Output format: text or json
+    #[arg(short, long, default_value = "text", value_name = "FMT")]
+    format: String,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Find tests affected by changes
-    Affected {
-        /// Git reference to compare against (branch, commit, tag)
-        #[arg(short, long)]
-        base: Option<String>,
-
-        /// Find changes since this commit (commit..HEAD range)
-        #[arg(long, conflicts_with = "base")]
-        since: Option<String>,
-
-        /// Output format: paths, list, json (aliases: jest, vitest)
-        #[arg(short, long, default_value = "paths")]
-        format: String,
-
-        /// Output affected source files instead of tests
-        #[arg(long)]
-        sources: bool,
-
-        /// Disable cache
-        #[arg(long)]
-        no_cache: bool,
-
-        /// Project root directory
-        #[arg(short, long)]
-        root: Option<PathBuf>,
-
-        /// Execute command with {} replaced by affected files
-        #[arg(short = 'x', long)]
-        exec: Option<String>,
-
-        /// Stop on first test failure (only with --exec)
-        #[arg(long)]
-        fail_fast: bool,
-
-        /// If affected tests exceed this threshold, use all tests instead
-        #[arg(long)]
-        threshold: Option<usize>,
-
-        /// Disable barrel import expansion (use barrel file as dependency instead of actual sources)
-        #[arg(long)]
-        no_barrel_expand: bool,
-    },
+    Affected(AffectedArgs),
 
     /// Explain why a test is affected by changes
-    Why {
-        /// The test file to explain
-        test: PathBuf,
-
-        /// Git reference to compare against (branch, commit, tag)
-        #[arg(short, long)]
-        base: Option<String>,
-
-        /// Find changes since this commit (commit..HEAD range)
-        #[arg(long, conflicts_with = "base")]
-        since: Option<String>,
-
-        /// Project root directory
-        #[arg(short, long)]
-        root: Option<PathBuf>,
-
-        /// Disable cache
-        #[arg(long)]
-        no_cache: bool,
-
-        /// Show all paths, not just the shortest
-        #[arg(long)]
-        all: bool,
-    },
+    Why(WhyArgs),
 
     /// Build or rebuild the dependency graph
     Build {
         /// Project root directory
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "PATH")]
         root: Option<PathBuf>,
+
+        /// Disable barrel import expansion
+        #[arg(long)]
+        no_barrel_expand: bool,
+
+        /// Print phase timings to stderr
+        #[arg(long)]
+        timings: bool,
     },
 
     /// Analyze and rewrite barrel imports to direct imports
@@ -111,373 +190,1585 @@ enum BarrelAction {
     Analyze {
         /// Path to the barrel file (index.ts)
         file: PathBuf,
-        
+
         /// Project root directory
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "PATH")]
         root: Option<PathBuf>,
     },
-    
+
     /// Find all barrel files in a directory
     Find {
         /// Directory to search
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "PATH")]
         dir: Option<PathBuf>,
-        
+
         /// Project root directory
-        #[arg(short, long)]
+        #[arg(short, long, value_name = "PATH")]
         root: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ThresholdSpec {
+    Count(usize),
+    Percent(f64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhyFormat {
+    Text,
+    Json,
+}
+
+impl std::str::FromStr for WhyFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            _ => Err(format!("Unknown format: {s}. Use: text, json")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct WhyJsonOutput {
+    test: String,
+    in_graph: bool,
+    affected: bool,
+    paths: Vec<Vec<String>>,
+}
+
+struct PreparedAffected {
+    root: PathBuf,
+    output_format: OutputFormat,
+    display_tests: Vec<PathBuf>,
+    display_sources: Vec<PathBuf>,
+    total_tests: usize,
+    total_sources: usize,
+    trigger_reason: Option<String>,
+    top_drivers: Vec<(PathBuf, usize)>,
+}
+
+struct EvaluatedWhy {
+    test_display: String,
+    result: WhyResult,
+    changed_files: Vec<PathBuf>,
+    no_changes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BarrelFindEntry {
+    path: PathBuf,
+    re_exports: usize,
+    has_side_effects: bool,
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
     let result = match cli.command {
-        Commands::Affected { 
-            base, since, format, sources, no_cache, root, exec, fail_fast, threshold, no_barrel_expand 
-        } => {
-            run_affected(base, since, format, sources, no_cache, root, exec, fail_fast, threshold, no_barrel_expand)
-        }
-        Commands::Why { test, base, since, root, no_cache, all } => {
-            run_why(test, base, since, root, no_cache, all)
-        }
-        Commands::Build { root } => {
-            run_build(root)
-        }
-        Commands::Barrel { action } => {
-            run_barrel(action)
-        }
+        Commands::Affected(args) => run_affected(&args),
+        Commands::Why(args) => run_why(&args),
+        Commands::Build {
+            root,
+            no_barrel_expand,
+            timings,
+        } => run_build(root, no_barrel_expand, timings),
+        Commands::Barrel { action } => run_barrel(action),
     };
 
     match result {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("Error: {}", e);
+            eprintln!("Error: {e}");
             ExitCode::FAILURE
         }
     }
 }
 
 fn get_root(root: Option<PathBuf>) -> PathBuf {
-    root.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    let p = root.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    std::fs::canonicalize(&p).unwrap_or(p)
 }
 
-fn load_graph(root: &PathBuf, config: &Config, cache: &CacheManager, no_cache: bool) -> Result<scopetest::DependencyGraph> {
+fn load_graph(
+    root: &Path,
+    config: &Config,
+    cache: &CacheManager,
+    no_cache: bool,
+    verbose: bool,
+    timings: bool,
+) -> Result<(DependencyGraph, HashSet<PathBuf>)> {
+    let start = Instant::now();
+    let builder = GraphBuilder::new(root.to_path_buf(), config.clone());
+    let expected_hash = builder.config_and_tsconfig_hash();
+
     if !no_cache && config.cache_enabled {
-        match cache.load() {
+        match cache.load(Some(expected_hash)) {
             Ok(Some(mut g)) => {
-                let builder = GraphBuilder::new(root.clone(), config.clone());
-                let updated = builder.update_incremental(&mut g)?;
-                if updated > 0 {
-                    let _ = cache.save(&g);
+                if verbose {
+                    eprintln!(
+                        "Loaded cached graph ({} files, {} edges)",
+                        g.file_count(),
+                        g.edge_count()
+                    );
                 }
-                Ok(g)
+                let update = builder.update_incremental(&mut g)?;
+                if verbose {
+                    eprintln!(
+                        "Incremental update: {} updated, {} deleted dependents",
+                        update.updated_count,
+                        update.deleted_dependents.len()
+                    );
+                }
+                if (update.updated_count > 0 || !update.deleted_dependents.is_empty())
+                    && let Err(e) = cache.save(&g)
+                    && verbose
+                {
+                    eprintln!("Warning: Failed to save cache: {e}");
+                }
+                if timings {
+                    eprintln!("[timing] load_graph (cached): {:.2?}", start.elapsed());
+                }
+                return Ok((g, update.deleted_dependents));
             }
-            _ => {
-                let builder = GraphBuilder::new(root.clone(), config.clone());
-                let g = builder.build()?;
-                let _ = cache.save(&g);
-                Ok(g)
+            Ok(None) => {
+                if verbose {
+                    eprintln!("Cache miss, building dependency graph...");
+                }
+            }
+            Err(CacheError::ConfigMismatch) => {
+                if verbose {
+                    eprintln!("Cache invalidated (config or tsconfig changed), rebuilding...");
+                }
+            }
+            Err(CacheError::VersionMismatch) => {
+                if verbose {
+                    eprintln!("Cache invalidated (version mismatch), rebuilding...");
+                }
+            }
+            Err(CacheError::Corrupted) => {
+                if verbose {
+                    eprintln!("Cache corrupted, rebuilding...");
+                }
+            }
+            Err(e) => {
+                if verbose {
+                    eprintln!("Cache load failed ({e}), rebuilding...");
+                }
             }
         }
+
+        let g = builder.build()?;
+        if let Err(e) = cache.save(&g)
+            && verbose
+        {
+            eprintln!("Warning: Failed to save cache: {e}");
+        }
+        if verbose {
+            eprintln!(
+                "Built dependency graph ({} files, {} edges)",
+                g.file_count(),
+                g.edge_count()
+            );
+        }
+        if timings {
+            eprintln!("[timing] load_graph (build): {:.2?}", start.elapsed());
+        }
+        Ok((g, HashSet::new()))
     } else {
-        let builder = GraphBuilder::new(root.clone(), config.clone());
-        Ok(builder.build()?)
+        if verbose {
+            eprintln!("Cache disabled, building dependency graph...");
+        }
+        let g = builder.build()?;
+        if verbose {
+            eprintln!(
+                "Built dependency graph ({} files, {} edges)",
+                g.file_count(),
+                g.edge_count()
+            );
+        }
+        if timings {
+            eprintln!(
+                "[timing] load_graph (no-cache build): {:.2?}",
+                start.elapsed()
+            );
+        }
+        Ok((g, HashSet::new()))
     }
 }
 
-fn run_affected(
-    base: Option<String>,
-    since: Option<String>,
-    format: String,
-    sources: bool,
-    no_cache: bool,
-    root: Option<PathBuf>,
-    exec: Option<String>,
+fn parse_threshold(raw: &str) -> Result<ThresholdSpec> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Invalid threshold '{raw}': value cannot be empty");
+    }
+
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let pct: f64 = pct_str.trim().parse().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid threshold percentage '{raw}': expected a number between 0 and 100 followed by '%'"
+            )
+        })?;
+        if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
+            bail!("Invalid threshold percentage '{raw}': value must be between 0% and 100%");
+        }
+        Ok(ThresholdSpec::Percent(pct))
+    } else {
+        let count: usize = trimmed.parse().map_err(|_| {
+            anyhow::anyhow!(
+                "Invalid threshold '{raw}': expected a non-negative integer count or a percentage like '50%'"
+            )
+        })?;
+        Ok(ThresholdSpec::Count(count))
+    }
+}
+
+fn check_threshold_exceeded(
+    spec: ThresholdSpec,
+    count: usize,
+    total: usize,
+    sources_mode: bool,
+) -> Option<String> {
+    let target_label = if sources_mode { "sources" } else { "tests" };
+    match spec {
+        ThresholdSpec::Count(max) => {
+            if count > max {
+                Some(format!(
+                    "Threshold exceeded: {count} affected {target_label} > {max} max"
+                ))
+            } else {
+                None
+            }
+        }
+        ThresholdSpec::Percent(pct) => {
+            if total > 0 && (count as f64) > ((total as f64) * pct / 100.0) {
+                let actual_pct = (count as f64 / total as f64) * 100.0;
+                Some(format!(
+                    "Threshold exceeded: {count}/{total} affected {target_label} ({actual_pct:.1}%) > {pct}%"
+                ))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn clean_lexically(path: &Path) -> PathBuf {
+    let mut components: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match components.last() {
+                Some(Component::Normal(_)) => {
+                    components.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    components.push(Component::ParentDir);
+                }
+            },
+            c => components.push(c),
+        }
+    }
+    if components.is_empty() {
+        PathBuf::from(".")
+    } else {
+        components.iter().collect()
+    }
+}
+
+fn resolve_cli_path_for_root(root: &Path, cwd: &Path, input: PathBuf) -> PathBuf {
+    if input.is_absolute() {
+        return input;
+    }
+
+    let from_root = root.join(&input);
+    if from_root.exists() {
+        return from_root;
+    }
+
+    let from_cwd = cwd.join(&input);
+    if from_cwd.exists() {
+        return from_cwd;
+    }
+
+    if let Ok(canon_cwd) = std::fs::canonicalize(cwd) {
+        let clean_joined = clean_lexically(&canon_cwd.join(&input));
+        if clean_joined.starts_with(root) {
+            return clean_joined;
+        }
+    }
+
+    input
+}
+
+fn resolve_existing_or_root_path(root: &Path, cwd: &Path, input: &Path) -> PathBuf {
+    if input.is_absolute() {
+        return input.to_path_buf();
+    }
+
+    let from_root = root.join(input);
+    if from_root.exists() {
+        return from_root;
+    }
+
+    let from_cwd = cwd.join(input);
+    if from_cwd.exists() {
+        return from_cwd;
+    }
+
+    from_root
+}
+
+fn normalize_relative_to_root(root: &Path, path: &Path) -> PathBuf {
+    let canon_or_clean = std::fs::canonicalize(path).unwrap_or_else(|_| clean_lexically(path));
+    if let Ok(rel) = canon_or_clean.strip_prefix(root) {
+        return DependencyGraph::normalize_rel_path(rel);
+    }
+    if let Ok(rel) = clean_lexically(path).strip_prefix(root) {
+        return DependencyGraph::normalize_rel_path(rel);
+    }
+    DependencyGraph::normalize_rel_path(path)
+}
+
+fn detect_git_changes(
+    root: &Path,
+    config: &Config,
+    base: Option<&str>,
+    since: Option<&str>,
+    staged: bool,
+    include_untracked: bool,
+) -> Result<ChangeSet> {
+    let git = GitChangeDetector::new(root.to_path_buf())?;
+    if staged {
+        Ok(git.detect_changes_staged()?)
+    } else if let Some(since_ref) = since {
+        Ok(git.detect_changes_since(since_ref)?)
+    } else {
+        let base_ref = base.map_or_else(
+            || git.get_default_base(Some(&config.default_base)),
+            str::to_string,
+        );
+        Ok(git.detect_changes_with_options(&base_ref, include_untracked)?)
+    }
+}
+
+fn is_in_node_modules(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::Normal(part) if part == "node_modules"))
+}
+
+fn format_paths_for_output(paths: &[PathBuf], root: &Path, absolute: bool) -> Vec<PathBuf> {
+    if absolute {
+        paths
+            .iter()
+            .map(|p| {
+                if p.is_absolute() {
+                    p.clone()
+                } else {
+                    root.join(p)
+                }
+            })
+            .collect()
+    } else {
+        paths.to_vec()
+    }
+}
+
+fn compute_top_drivers(
+    finder: &AffectedTestFinder<'_>,
+    changes: &ChangeSet,
+    ignore_type_only: bool,
+    root: &Path,
+    absolute: bool,
+) -> Vec<(PathBuf, usize)> {
+    let opts = FindOptions {
+        ignore_type_only,
+        ..Default::default()
+    };
+    let mut seen = HashSet::new();
+    let mut drivers = Vec::new();
+
+    for changed_path in changes
+        .all_changed()
+        .into_iter()
+        .chain(changes.all_deleted_or_renamed_old())
+    {
+        if !seen.insert(changed_path.clone()) {
+            continue;
+        }
+        let single = ChangeSet {
+            modified: vec![changed_path.clone()],
+            ..Default::default()
+        };
+        let res = finder.find_affected_with_options(&single, &opts);
+        if !res.tests.is_empty() {
+            let display_path = if absolute && !changed_path.is_absolute() {
+                root.join(&changed_path)
+            } else {
+                changed_path
+            };
+            drivers.push((display_path, res.tests.len()));
+        }
+    }
+
+    drivers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    drivers.truncate(10);
+    drivers
+}
+
+fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
+    let output_format: OutputFormat = args.format.parse().map_err(anyhow::Error::msg)?;
+    let threshold_spec = args.threshold.as_deref().map(parse_threshold).transpose()?;
+
+    if let Some(ref cmd_template) = args.exec
+        && !cmd_template.contains("{}")
+    {
+        bail!("--exec command must contain '{{}}' placeholder");
+    }
+    if args.batch_size == Some(0) {
+        bail!("--batch-size must be greater than 0");
+    }
+
+    let root = get_root(args.root.clone());
+    let mut config = Config::load(&root)?;
+    if args.no_barrel_expand {
+        config.expand_barrels = false;
+    }
+    let ignore_type_only = config.ignore_type_imports || args.ignore_type_imports;
+    let cache = CacheManager::new(&root);
+
+    let (graph, deleted_dependents) = load_graph(
+        &root,
+        &config,
+        &cache,
+        args.no_cache,
+        args.verbose,
+        args.timings,
+    )?;
+
+    let changes_start = Instant::now();
+    let changes = if !args.files.is_empty() {
+        let cwd = std::env::current_dir()?;
+        let resolved: Vec<PathBuf> = args
+            .files
+            .iter()
+            .cloned()
+            .map(|f| resolve_cli_path_for_root(&root, &cwd, f))
+            .collect();
+        ChangeSet::from_files(&root, resolved)
+    } else {
+        detect_git_changes(
+            &root,
+            &config,
+            args.base.as_deref(),
+            args.since.as_deref(),
+            args.staged,
+            !args.no_untracked,
+        )?
+    };
+
+    if args.verbose {
+        eprintln!(
+            "Detected changes: {} modified, {} added, {} deleted, {} renamed",
+            changes.modified.len(),
+            changes.added.len(),
+            changes.deleted.len(),
+            changes.renamed.len()
+        );
+    }
+    if args.timings {
+        eprintln!("[timing] change_detection: {:.2?}", changes_start.elapsed());
+    }
+
+    let find_start = Instant::now();
+    let finder = AffectedTestFinder::new(&graph);
+    let options = FindOptions {
+        ignore_type_only,
+        extra_affected_files: deleted_dependents,
+        ..Default::default()
+    };
+    let mut result = finder.find_affected_with_options(&changes, &options);
+    let (total_tests, total_sources) = finder.get_totals();
+    if args.timings {
+        eprintln!("[timing] find_affected: {:.2?}", find_start.elapsed());
+    }
+
+    if let Some(spec) = threshold_spec {
+        let count = if args.sources {
+            result.sources.len()
+        } else {
+            result.tests.len()
+        };
+        let total = if args.sources {
+            total_sources
+        } else {
+            total_tests
+        };
+
+        if let Some(reason) = check_threshold_exceeded(spec, count, total, args.sources) {
+            let target_label = if args.sources { "sources" } else { "tests" };
+            eprintln!("{reason}. Using all {target_label}.");
+            result.trigger_reason = Some(reason);
+
+            if args.sources {
+                let mut all_sources: Vec<PathBuf> = graph
+                    .get_all_files()
+                    .into_iter()
+                    .filter_map(|id| graph.get_file_node(id))
+                    .filter(|node| {
+                        !node.is_test
+                            && node.kind == NodeKind::Source
+                            && !is_in_node_modules(&node.path)
+                    })
+                    .map(|node| node.path.clone())
+                    .collect();
+                all_sources.sort();
+                all_sources.dedup();
+                result.sources = all_sources;
+            } else {
+                let mut all_tests: Vec<PathBuf> = graph
+                    .get_test_files()
+                    .into_iter()
+                    .filter_map(|id| graph.get_file_path(id).map(Path::to_path_buf))
+                    .collect();
+                all_tests.sort();
+                all_tests.dedup();
+                result.tests = all_tests;
+            }
+        }
+    }
+
+    let display_tests = format_paths_for_output(&result.tests, &root, args.absolute);
+    let display_sources = format_paths_for_output(&result.sources, &root, args.absolute);
+    let top_drivers = if output_format == OutputFormat::Markdown && args.exec.is_none() {
+        compute_top_drivers(&finder, &changes, ignore_type_only, &root, args.absolute)
+    } else {
+        Vec::new()
+    };
+
+    Ok(PreparedAffected {
+        root,
+        output_format,
+        display_tests,
+        display_sources,
+        total_tests,
+        total_sources,
+        trigger_reason: result.trigger_reason,
+        top_drivers,
+    })
+}
+
+fn run_affected(args: &AffectedArgs) -> Result<ExitCode> {
+    let total_start = Instant::now();
+    let prepared = prepare_affected(args)?;
+    let target_files: &[PathBuf] = if args.sources {
+        &prepared.display_sources
+    } else {
+        &prepared.display_tests
+    };
+
+    if let Some(ref cmd_template) = args.exec {
+        let code = execute_affected_command(
+            target_files,
+            cmd_template,
+            args.fail_fast,
+            args.batch_size,
+            &prepared.root,
+        )?;
+        if args.timings {
+            eprintln!("[timing] total: {:.2?}", total_start.elapsed());
+        }
+        return Ok(code);
+    }
+
+    let output = match prepared.output_format {
+        OutputFormat::Paths => OutputFormatter::format_paths(target_files),
+        OutputFormat::List => OutputFormatter::format_list(target_files),
+        OutputFormat::Json => OutputFormatter::format_json(
+            &prepared.display_tests,
+            &prepared.display_sources,
+            prepared.total_tests,
+            prepared.total_sources,
+            prepared.trigger_reason,
+            Vec::new(),
+        ),
+        OutputFormat::Markdown => OutputFormatter::format_markdown(
+            &prepared.display_tests,
+            &prepared.display_sources,
+            prepared.total_tests,
+            prepared.total_sources,
+            prepared.trigger_reason.as_deref(),
+            &prepared.top_drivers,
+        ),
+    };
+
+    if !output.is_empty() {
+        println!("{output}");
+    }
+
+    if args.timings {
+        eprintln!("[timing] total: {:.2?}", total_start.elapsed());
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn chunk_files_for_exec(
+    files: &[PathBuf],
+    cmd_template: &str,
+    max_files_per_chunk: Option<usize>,
+    max_cmd_len: usize,
+) -> Vec<Vec<PathBuf>> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+
+    let raw_placeholders = cmd_template.matches("{}").count();
+    let placeholder_count = raw_placeholders.max(1);
+    let base_len = cmd_template.len().saturating_sub(raw_placeholders * 2);
+
+    let mut chunks = Vec::new();
+    let mut current: Vec<PathBuf> = Vec::new();
+    let mut current_args_len = 0usize;
+
+    for file in files {
+        let q_len = OutputFormatter::format_paths_quoted(std::slice::from_ref(file)).len();
+        let next_args_len = if current.is_empty() {
+            q_len
+        } else {
+            current_args_len + 1 + q_len
+        };
+        let next_cmd_len = base_len + placeholder_count * next_args_len;
+
+        let exceeds_count = max_files_per_chunk.is_some_and(|max| current.len() >= max);
+        let exceeds_len = next_cmd_len > max_cmd_len;
+
+        if !current.is_empty() && (exceeds_count || exceeds_len) {
+            chunks.push(std::mem::take(&mut current));
+            current.push(file.clone());
+            current_args_len = q_len;
+        } else {
+            current.push(file.clone());
+            current_args_len = next_args_len;
+        }
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    chunks
+}
+
+fn run_shell_command(cmd_str: &str, root: &Path) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(windows)]
+    {
+        Command::new("cmd")
+            .args(["/C", cmd_str])
+            .current_dir(root)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()
+    }
+    #[cfg(not(windows))]
+    {
+        Command::new("sh")
+            .args(["-c", cmd_str])
+            .current_dir(root)
+            .stdin(std::process::Stdio::inherit())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .status()
+    }
+}
+
+fn exit_code_from_status(status: std::process::ExitStatus) -> ExitCode {
+    match status.code() {
+        Some(0) => ExitCode::SUCCESS,
+        Some(code) => {
+            let byte = u8::try_from(code).unwrap_or(1);
+            if byte == 0 {
+                ExitCode::from(1)
+            } else {
+                ExitCode::from(byte)
+            }
+        }
+        None => ExitCode::FAILURE,
+    }
+}
+
+fn execute_affected_command(
+    files: &[PathBuf],
+    cmd_template: &str,
     fail_fast: bool,
-    threshold: Option<usize>,
-    no_barrel_expand: bool,
+    batch_size: Option<usize>,
+    root: &Path,
 ) -> Result<ExitCode> {
+    if !cmd_template.contains("{}") {
+        bail!("--exec command must contain '{{}}' placeholder");
+    }
+    if batch_size == Some(0) {
+        bail!("--batch-size must be greater than 0");
+    }
+
+    if files.is_empty() {
+        eprintln!("No affected files found.");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let max_per_chunk = if let Some(n) = batch_size {
+        Some(n)
+    } else if fail_fast {
+        eprintln!(
+            "Warning: --fail-fast without --batch-size spawns one command per file; pass --batch-size or a test-runner bail flag for faster execution."
+        );
+        Some(1)
+    } else {
+        None
+    };
+
+    let chunks = chunk_files_for_exec(files, cmd_template, max_per_chunk, MAX_CMD_LEN);
+    let total_chunks = chunks.len();
+    let mut first_failure: Option<ExitCode> = None;
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let quoted_files = OutputFormatter::format_paths_quoted(chunk);
+        let cmd_str = cmd_template.replace("{}", &quoted_files);
+
+        if total_chunks > 1 {
+            eprintln!("Running batch {}/{}: {}", idx + 1, total_chunks, cmd_str);
+        } else {
+            eprintln!("Running: {cmd_str}");
+        }
+
+        let status = run_shell_command(&cmd_str, root)?;
+        if !status.success() {
+            let code = exit_code_from_status(status);
+            if fail_fast || total_chunks == 1 {
+                if fail_fast && total_chunks > 1 {
+                    eprintln!("Test failed, stopping (--fail-fast)");
+                }
+                return Ok(code);
+            }
+            if first_failure.is_none() {
+                first_failure = Some(code);
+            }
+        }
+    }
+
+    Ok(first_failure.unwrap_or(ExitCode::SUCCESS))
+}
+
+fn evaluate_why(args: &WhyArgs) -> Result<EvaluatedWhy> {
+    let root = get_root(args.root.clone());
+    let mut config = Config::load(&root)?;
+    if args.no_barrel_expand {
+        config.expand_barrels = false;
+    }
+    let ignore_type_only = config.ignore_type_imports || args.ignore_type_imports;
+    let cache = CacheManager::new(&root);
+
+    let (graph, _) = load_graph(&root, &config, &cache, args.no_cache, false, false)?;
+
+    let cwd = std::env::current_dir()?;
+    let candidate = resolve_existing_or_root_path(&root, &cwd, &args.test);
+    let normalized_test = normalize_relative_to_root(&root, &candidate);
+
+    let changes = detect_git_changes(
+        &root,
+        &config,
+        args.base.as_deref(),
+        args.since.as_deref(),
+        args.staged,
+        true,
+    )?;
+
+    let Some(test_id) = graph.get_file_id_relative(&root, &candidate) else {
+        return Ok(EvaluatedWhy {
+            test_display: normalized_test.to_string_lossy().into_owned(),
+            result: WhyResult::NotInGraph,
+            changed_files: Vec::new(),
+            no_changes: changes.is_empty(),
+        });
+    };
+
+    let graph_test_path = graph
+        .get_file_path(test_id)
+        .unwrap_or(&normalized_test)
+        .to_path_buf();
+    let test_display = graph_test_path.to_string_lossy().into_owned();
+
+    let changed_files: Vec<PathBuf> = changes
+        .all_changed()
+        .into_iter()
+        .chain(changes.all_deleted_or_renamed_old())
+        .collect();
+    let no_changes = changes.is_empty();
+
+    let finder = AffectedTestFinder::new(&graph);
+    let result = finder.explain_why(&graph_test_path, &changes, args.all, ignore_type_only);
+
+    Ok(EvaluatedWhy {
+        test_display,
+        result,
+        changed_files,
+        no_changes,
+    })
+}
+
+fn run_why(args: &WhyArgs) -> Result<ExitCode> {
+    let output_format: WhyFormat = args.format.parse().map_err(anyhow::Error::msg)?;
+    let evaluated = evaluate_why(args)?;
+
+    match evaluated.result {
+        WhyResult::NotInGraph => {
+            if output_format == WhyFormat::Json {
+                let json = WhyJsonOutput {
+                    test: evaluated.test_display,
+                    in_graph: false,
+                    affected: false,
+                    paths: Vec::new(),
+                };
+                println!("{}", serde_json::to_string_pretty(&json)?);
+            } else {
+                eprintln!(
+                    "Test '{}' was not found in the dependency graph.",
+                    evaluated.test_display
+                );
+            }
+            Ok(ExitCode::FAILURE)
+        }
+        WhyResult::NotAffected => {
+            if output_format == WhyFormat::Json {
+                let json = WhyJsonOutput {
+                    test: evaluated.test_display,
+                    in_graph: true,
+                    affected: false,
+                    paths: Vec::new(),
+                };
+                println!("{}", serde_json::to_string_pretty(&json)?);
+            } else if evaluated.no_changes {
+                eprintln!(
+                    "No changes detected. Test '{}' is NOT affected.",
+                    evaluated.test_display
+                );
+            } else {
+                eprintln!(
+                    "Test '{}' is NOT affected by current changes.",
+                    evaluated.test_display
+                );
+                eprintln!("\nChanged files:");
+                for f in &evaluated.changed_files {
+                    eprintln!("  - {}", f.display());
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        WhyResult::Affected(paths) => {
+            if output_format == WhyFormat::Json {
+                let json_paths = paths
+                    .iter()
+                    .map(|p| {
+                        p.chain
+                            .iter()
+                            .map(|node| node.to_string_lossy().into_owned())
+                            .collect()
+                    })
+                    .collect();
+                let json = WhyJsonOutput {
+                    test: evaluated.test_display,
+                    in_graph: true,
+                    affected: true,
+                    paths: json_paths,
+                };
+                println!("{}", serde_json::to_string_pretty(&json)?);
+            } else {
+                println!(
+                    "Test '{}' IS affected by changes.\n",
+                    evaluated.test_display
+                );
+                if args.all {
+                    println!("Dependency paths ({} found):\n", paths.len());
+                    for (i, path) in paths.iter().enumerate() {
+                        println!("  {}. {}", i + 1, path.format());
+                    }
+                } else if let Some(path) = paths.first() {
+                    println!("Shortest dependency path:\n");
+                    println!("  {}", path.format());
+                    println!("\nUse --all to see all paths.");
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn run_build(root: Option<PathBuf>, no_barrel_expand: bool, timings: bool) -> Result<ExitCode> {
+    let start = Instant::now();
     let root = get_root(root);
     let mut config = Config::load(&root)?;
-    config.expand_barrels = !no_barrel_expand;
-    let cache = CacheManager::new(&root);
-
-    let graph = load_graph(&root, &config, &cache, no_cache)?;
-
-    let git = GitChangeDetector::new(root.clone())?;
-    let changes = if let Some(ref since_ref) = since {
-        git.detect_changes_since(since_ref)?
-    } else {
-        let base_ref = base.unwrap_or_else(|| git.get_default_base());
-        git.detect_changes(&base_ref)?
-    };
-
-    // Find affected
-    let finder = AffectedTestFinder::new(&graph);
-    let result = finder.find_affected(&changes);
-    let (total_tests, total_sources) = finder.get_totals();
-
-    if let Some(max_tests) = threshold {
-        if result.tests.len() > max_tests {
-            eprintln!(
-                "Threshold exceeded: {} affected tests > {} max. Using all tests.",
-                result.tests.len(),
-                max_tests
-            );
-            let all_tests = graph.get_test_files();
-            let files: Vec<PathBuf> = all_tests
-                .iter()
-                .filter_map(|&id| graph.get_file_path(id).map(|p| p.to_path_buf()))
-                .collect();
-            return run_with_files(&files, &format, exec, fail_fast, &root, total_tests, total_sources);
-        }
+    if no_barrel_expand {
+        config.expand_barrels = false;
     }
-
-    let files = if sources { &result.sources } else { &result.tests };
-    run_with_files(files, &format, exec, fail_fast, &root, total_tests, total_sources)
-}
-
-fn run_with_files(
-    files: &[PathBuf],
-    format: &str,
-    exec: Option<String>,
-    fail_fast: bool,
-    root: &PathBuf,
-    total_tests: usize,
-    total_sources: usize,
-) -> Result<ExitCode> {
-    let output_format: OutputFormat = format.parse()
-        .map_err(|e: String| anyhow::anyhow!(e))?;
-
-    let files_vec: Vec<PathBuf> = files.to_vec();
-    let output = match output_format {
-        OutputFormat::Paths => OutputFormatter::format_paths(files),
-        OutputFormat::Json => OutputFormatter::format_json(
-            &files_vec,
-            &files_vec,
-            total_tests,
-            total_sources,
-        ),
-        OutputFormat::List => OutputFormatter::format_list(files),
-    };
-
-    // Execute command or print output
-    if let Some(cmd_template) = exec {
-        if files.is_empty() {
-            eprintln!("No affected files found.");
-            return Ok(ExitCode::SUCCESS);
-        }
-
-        if fail_fast {
-            for file in files {
-                let file_str = file.to_string_lossy();
-                let cmd_str = cmd_template.replace("{}", &file_str);
-                
-                eprintln!("Running: {}", cmd_str);
-                
-                let status = Command::new("sh")
-                    .arg("-c")
-                    .arg(&cmd_str)
-                    .current_dir(&root)
-                    .stdin(std::process::Stdio::inherit())
-                    .stdout(std::process::Stdio::inherit())
-                    .stderr(std::process::Stdio::inherit())
-                    .status()?;
-
-                if !status.success() {
-                    eprintln!("Test failed, stopping (--fail-fast)");
-                    return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
-                }
-            }
-        } else {
-            let files_str = OutputFormatter::format_paths(files);
-            let cmd_str = cmd_template.replace("{}", &files_str);
-            
-            eprintln!("Running: {}", cmd_str);
-            
-            let status = Command::new("sh")
-                .arg("-c")
-                .arg(&cmd_str)
-                .current_dir(&root)
-                .stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::inherit())
-                .stderr(std::process::Stdio::inherit())
-                .status()?;
-
-            if !status.success() {
-                return Ok(ExitCode::from(status.code().unwrap_or(1) as u8));
-            }
-        }
-    } else {
-        println!("{}", output);
-    }
-
-    Ok(ExitCode::SUCCESS)
-}
-
-fn run_why(
-    test: PathBuf,
-    base: Option<String>,
-    since: Option<String>,
-    root: Option<PathBuf>,
-    no_cache: bool,
-    all: bool,
-) -> Result<ExitCode> {
-    let root = get_root(root);
-    let config = Config::load(&root)?;
-    let cache = CacheManager::new(&root);
-
-    let graph = load_graph(&root, &config, &cache, no_cache)?;
-
-    let test_path = if test.is_absolute() {
-        test
-    } else {
-        root.join(&test)
-    };
-
-    let git = GitChangeDetector::new(root.clone())?;
-    let changes = if let Some(ref since_ref) = since {
-        git.detect_changes_since(since_ref)?
-    } else {
-        let base_ref = base.unwrap_or_else(|| git.get_default_base());
-        git.detect_changes(&base_ref)?
-    };
-
-    if changes.is_empty() {
-        eprintln!("No changes detected.");
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    let finder = AffectedTestFinder::new(&graph);
-
-    let affected = finder.find_affected(&changes);
-    let test_canonical = std::fs::canonicalize(&test_path).unwrap_or(test_path.clone());
-    let is_affected = affected.tests.iter().any(|t| {
-        std::fs::canonicalize(t).unwrap_or(t.clone()) == test_canonical
-    });
-
-    if !is_affected {
-        eprintln!("Test '{}' is NOT affected by current changes.", test_path.display());
-        eprintln!("\nChanged files:");
-        let changed_files = changes.all_changed();
-        for f in &changed_files {
-            eprintln!("  - {}", f.display());
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    println!("Test '{}' IS affected by changes.\n", test_path.display());
-
-    if all {
-        let paths = finder.find_all_paths_to_test(&test_path, &changes);
-        if paths.is_empty() {
-            println!("Could not trace dependency path (test may import changed file directly).");
-        } else {
-            println!("Dependency paths ({} found):\n", paths.len());
-            for (i, path) in paths.iter().enumerate() {
-                println!("  {}. {}", i + 1, path.format());
-            }
-        }
-    } else {
-        match finder.find_why(&test_path, &changes) {
-            Some(path) => {
-                println!("Shortest dependency path:\n");
-                println!("  {}", path.format());
-                println!("\nUse --all to see all paths.");
-            }
-            None => {
-                println!("Could not trace dependency path (test may import changed file directly).");
-            }
-        }
-    }
-
-    Ok(ExitCode::SUCCESS)
-}
-
-fn run_build(root: Option<PathBuf>) -> Result<ExitCode> {
-    let root = get_root(root);
-    let config = Config::load(&root)?;
     let cache = CacheManager::new(&root);
 
     eprintln!("Building dependency graph...");
-    
+
     let builder = GraphBuilder::new(root, config);
     let graph = builder.build()?;
-    
-    eprintln!("Found {} files with {} dependencies", graph.file_count(), graph.edge_count());
-    
+
+    eprintln!(
+        "Found {} files with {} dependencies",
+        graph.file_count(),
+        graph.edge_count()
+    );
+
     cache.save(&graph)?;
     eprintln!("Cache saved.");
+
+    if timings {
+        eprintln!("[timing] build: {:.2?}", start.elapsed());
+    }
 
     Ok(ExitCode::SUCCESS)
 }
 
+fn find_barrels_with_reexports(
+    root: &Path,
+    dir: Option<&Path>,
+) -> Result<(PathBuf, Vec<BarrelFindEntry>)> {
+    let config = Config::load(root)?;
+    let resolver = Arc::new(PathResolver::with_extensions(
+        root.to_path_buf(),
+        config.extensions.clone(),
+        config.asset_extensions.clone(),
+    ));
+    let mut analyzer =
+        BarrelAnalyzer::with_resolver(Arc::clone(&resolver), config.barrel_filenames);
+
+    let search_dir = match dir {
+        Some(d) => {
+            let cwd = std::env::current_dir()?;
+            resolve_existing_or_root_path(root, &cwd, d)
+        }
+        None => root.to_path_buf(),
+    };
+
+    let barrels = analyzer.find_barrels(&search_dir);
+    let mut entries = Vec::new();
+
+    for barrel in barrels {
+        let barrel_rel = resolver.to_relative(&barrel);
+        let Some(info) = analyzer.get_barrel_info(&barrel_rel) else {
+            continue;
+        };
+        let re_exports = info
+            .exports
+            .values()
+            .filter(|s| s.source_path != barrel_rel)
+            .count();
+
+        if re_exports > 0 || info.has_side_effects {
+            entries.push(BarrelFindEntry {
+                path: barrel_rel,
+                re_exports,
+                has_side_effects: info.has_side_effects,
+            });
+        }
+    }
+
+    Ok((search_dir, entries))
+}
 
 fn run_barrel(action: BarrelAction) -> Result<ExitCode> {
     match action {
         BarrelAction::Analyze { file, root } => {
             let root = get_root(root);
-            let mut analyzer = BarrelAnalyzer::new(root);
-            
-            let file_path = if file.is_absolute() {
-                file
-            } else {
-                std::env::current_dir()?.join(&file)
-            };
-            
+            let config = Config::load(&root)?;
+            let resolver = Arc::new(PathResolver::with_extensions(
+                root.clone(),
+                config.extensions,
+                config.asset_extensions,
+            ));
+            let mut analyzer = BarrelAnalyzer::with_resolver(resolver, config.barrel_filenames);
+
+            let cwd = std::env::current_dir()?;
+            let file_path = resolve_existing_or_root_path(&root, &cwd, &file);
+            if !file_path.exists() {
+                bail!("Barrel file not found: {}", file_path.display());
+            }
+
             let exports = analyzer.analyze_barrel(&file_path);
-            
+
             if exports.is_empty() {
                 eprintln!("No exports found in {}", file_path.display());
                 return Ok(ExitCode::SUCCESS);
             }
-            
+
             println!("Exports from {}:\n", file_path.display());
-            
+
             let mut sorted: Vec<_> = exports.iter().collect();
             sorted.sort_by_key(|(name, _)| *name);
-            
+
             for (name, source) in sorted {
                 let source_display = source.source_path.display();
                 if let Some(ref orig) = source.original_name {
-                    println!("  {} (as {}) <- {}", name, orig, source_display);
+                    println!("  {name} (as {orig}) <- {source_display}");
                 } else {
-                    println!("  {} <- {}", name, source_display);
+                    println!("  {name} <- {source_display}");
                 }
             }
-            
+
             println!("\nTotal: {} exports", exports.len());
             Ok(ExitCode::SUCCESS)
         }
-        
+
         BarrelAction::Find { dir, root } => {
             let root = get_root(root);
-            let search_dir = dir.unwrap_or(root.clone());
-            let mut analyzer = BarrelAnalyzer::new(root);
-            
-            let barrels = analyzer.find_barrels(&search_dir);
-            
-            if barrels.is_empty() {
+            let (search_dir, entries) = find_barrels_with_reexports(&root, dir.as_deref())?;
+
+            if entries.is_empty() {
                 eprintln!("No barrel files found in {}", search_dir.display());
                 return Ok(ExitCode::SUCCESS);
             }
-            
-            println!("Found {} barrel files:\n", barrels.len());
-            
-            for barrel in &barrels {
-                let exports = analyzer.analyze_barrel(barrel);
-                let barrel_canonical = std::fs::canonicalize(barrel).unwrap_or(barrel.clone());
-                let re_exports: usize = exports.values()
-                    .filter(|s| s.source_path != barrel_canonical)
-                    .count();
-                
-                if re_exports > 0 {
-                    println!("  {} ({} re-exports)", barrel.display(), re_exports);
+
+            println!("Found {} barrel files:\n", entries.len());
+
+            for entry in entries {
+                if entry.has_side_effects && entry.re_exports == 0 {
+                    println!("  {} (side-effects only)", entry.path.display());
+                } else if entry.has_side_effects {
+                    println!(
+                        "  {} ({} re-exports, side-effects)",
+                        entry.path.display(),
+                        entry.re_exports
+                    );
+                } else {
+                    println!(
+                        "  {} ({} re-exports)",
+                        entry.path.display(),
+                        entry.re_exports
+                    );
                 }
             }
-            
+
             Ok(ExitCode::SUCCESS)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn git_cmd(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("failed to invoke git");
+        assert!(
+            output.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn init_git_repo() -> TempDir {
+        let dir = TempDir::new().unwrap();
+        git_cmd(dir.path(), &["init"]);
+        git_cmd(dir.path(), &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        git_cmd(dir.path(), &["config", "user.email", "test@example.com"]);
+        git_cmd(dir.path(), &["config", "user.name", "Test User"]);
+        git_cmd(dir.path(), &["config", "commit.gpgsign", "false"]);
+        dir
+    }
+
+    #[test]
+    fn test_cli_parsing_flags_and_conflicts() {
+        let cli = Cli::try_parse_from([
+            "scopetest",
+            "affected",
+            "--files",
+            "src/a.ts",
+            "src/b.ts",
+            "-f",
+            "markdown",
+            "--no-untracked",
+            "--batch-size",
+            "10",
+            "--threshold",
+            "50%",
+            "--no-barrel-expand",
+            "--absolute",
+            "--ignore-type-imports",
+            "--verbose",
+            "--timings",
+        ])
+        .unwrap();
+
+        match cli.command {
+            Commands::Affected(args) => {
+                assert_eq!(
+                    args.files,
+                    vec![PathBuf::from("src/a.ts"), PathBuf::from("src/b.ts")]
+                );
+                assert_eq!(args.format, "markdown");
+                assert!(args.no_untracked);
+                assert_eq!(args.batch_size, Some(10));
+                assert_eq!(args.threshold.as_deref(), Some("50%"));
+                assert!(args.no_barrel_expand);
+                assert!(args.absolute);
+                assert!(args.ignore_type_imports);
+                assert!(args.verbose);
+                assert!(args.timings);
+            }
+            _ => panic!("expected Affected command"),
+        }
+
+        // Conflicts on `affected`
+        let err = Cli::try_parse_from(["scopetest", "affected", "--staged", "--base", "main"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        let err = Cli::try_parse_from(["scopetest", "affected", "--staged", "--since", "HEAD~1"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        let err = Cli::try_parse_from(["scopetest", "affected", "--files", "a.ts", "--staged"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        let err =
+            Cli::try_parse_from(["scopetest", "affected", "--files", "a.ts", "--base", "main"])
+                .err()
+                .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        // `why` parsing and conflicts
+        let why_cli = Cli::try_parse_from([
+            "scopetest",
+            "why",
+            "src/a.spec.ts",
+            "--staged",
+            "--no-barrel-expand",
+            "--ignore-type-imports",
+            "--all",
+            "-f",
+            "json",
+        ])
+        .unwrap();
+        match why_cli.command {
+            Commands::Why(args) => {
+                assert_eq!(args.test, PathBuf::from("src/a.spec.ts"));
+                assert!(args.staged);
+                assert!(args.no_barrel_expand);
+                assert!(args.ignore_type_imports);
+                assert!(args.all);
+                assert_eq!(args.format, "json");
+            }
+            _ => panic!("expected Why command"),
+        }
+
+        let err = Cli::try_parse_from([
+            "scopetest",
+            "why",
+            "a.spec.ts",
+            "--staged",
+            "--since",
+            "HEAD~1",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        // `build` flags
+        let build_cli =
+            Cli::try_parse_from(["scopetest", "build", "--no-barrel-expand", "--timings"]).unwrap();
+        match build_cli.command {
+            Commands::Build {
+                no_barrel_expand,
+                timings,
+                ..
+            } => {
+                assert!(no_barrel_expand);
+                assert!(timings);
+            }
+            _ => panic!("expected Build command"),
+        }
+    }
+
+    #[test]
+    fn test_threshold_parsing_and_evaluation() {
+        assert_eq!(parse_threshold("100").unwrap(), ThresholdSpec::Count(100));
+        assert_eq!(parse_threshold("0").unwrap(), ThresholdSpec::Count(0));
+        assert_eq!(
+            parse_threshold("50%").unwrap(),
+            ThresholdSpec::Percent(50.0)
+        );
+        assert_eq!(
+            parse_threshold(" 33.5 % ").unwrap(),
+            ThresholdSpec::Percent(33.5)
+        );
+        assert_eq!(parse_threshold("0%").unwrap(), ThresholdSpec::Percent(0.0));
+        assert_eq!(
+            parse_threshold("100%").unwrap(),
+            ThresholdSpec::Percent(100.0)
+        );
+
+        assert!(parse_threshold("").is_err());
+        assert!(parse_threshold("-1").is_err());
+        assert!(parse_threshold("-5%").is_err());
+        assert!(parse_threshold("101%").is_err());
+        assert!(parse_threshold("NaN%").is_err());
+        assert!(parse_threshold("inf%").is_err());
+        assert!(parse_threshold("abc").is_err());
+        assert!(parse_threshold("%").is_err());
+
+        // 5 of 8 = 62.5% > 50%
+        assert!(check_threshold_exceeded(ThresholdSpec::Percent(50.0), 5, 8, false).is_some());
+        // 4 of 8 = 50.0% <= 50%
+        assert!(check_threshold_exceeded(ThresholdSpec::Percent(50.0), 4, 8, false).is_none());
+        // 0 of 0 does not trigger
+        assert!(check_threshold_exceeded(ThresholdSpec::Percent(0.0), 0, 0, false).is_none());
+        // Count check
+        assert!(
+            check_threshold_exceeded(ThresholdSpec::Count(2), 3, 10, true)
+                .unwrap()
+                .contains("sources")
+        );
+        assert!(check_threshold_exceeded(ThresholdSpec::Count(2), 2, 10, false).is_none());
+    }
+
+    #[test]
+    fn test_chunk_files_for_exec_respects_count_and_length() {
+        let files = vec![
+            PathBuf::from("src/a.spec.ts"),
+            PathBuf::from("app/(auth)/[id]/page.spec.tsx"),
+            PathBuf::from("src/my component/b.spec.ts"),
+            PathBuf::from("src/c.spec.ts"),
+            PathBuf::from("src/d.spec.ts"),
+        ];
+
+        // Batch size of 2
+        let by_count = chunk_files_for_exec(&files, "npx vitest run {}", Some(2), 32_000);
+        assert_eq!(by_count.len(), 3);
+        assert_eq!(by_count[0].len(), 2);
+        assert_eq!(by_count[1].len(), 2);
+        assert_eq!(by_count[2].len(), 1);
+
+        // Fail-fast chunks of 1
+        let by_one = chunk_files_for_exec(&files, "npx vitest run {}", Some(1), 32_000);
+        assert_eq!(by_one.len(), 5);
+
+        // Length limit forces splitting
+        let by_len = chunk_files_for_exec(&files, "run {}", None, 55);
+        assert!(by_len.len() > 1);
+        for chunk in &by_len {
+            let cmd = format!("run {}", OutputFormatter::format_paths_quoted(chunk));
+            assert!(cmd.len() <= 55 || chunk.len() == 1);
+        }
+        let flattened: Vec<PathBuf> = by_len.into_iter().flatten().collect();
+        assert_eq!(flattened, files);
+    }
+
+    #[test]
+    fn test_resolve_cli_path_for_root_handles_cwd_and_root_relative() {
+        let temp = TempDir::new().unwrap();
+        let repo = std::fs::canonicalize(temp.path()).unwrap();
+        let pkg = repo.join("packages/app");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(pkg.join("src/a.ts"), "export const a = 1;").unwrap();
+
+        // Root-relative existing file
+        let r1 = resolve_cli_path_for_root(&pkg, &repo, PathBuf::from("src/a.ts"));
+        let cs1 = ChangeSet::from_files(&pkg, vec![r1]);
+        assert_eq!(cs1.modified, vec![PathBuf::from("src/a.ts")]);
+
+        // Cwd-relative existing file when cwd is monorepo root and --root is packages/app
+        let r2 = resolve_cli_path_for_root(&pkg, &repo, PathBuf::from("packages/app/src/a.ts"));
+        let cs2 = ChangeSet::from_files(&pkg, vec![r2]);
+        assert_eq!(cs2.modified, vec![PathBuf::from("src/a.ts")]);
+
+        // Cwd-relative deleted file inside pkg
+        let r3 =
+            resolve_cli_path_for_root(&pkg, &repo, PathBuf::from("packages/app/src/deleted.ts"));
+        let cs3 = ChangeSet::from_files(&pkg, vec![r3]);
+        assert_eq!(cs3.modified, vec![PathBuf::from("src/deleted.ts")]);
+    }
+
+    #[test]
+    fn test_load_graph_config_invalidation_and_deleted_dependents() {
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(root.join("src/leaf.ts"), "export const x = 1;").unwrap();
+        fs::write(
+            root.join("src/leaf.spec.ts"),
+            "import { x } from './leaf'; export const t = x;",
+        )
+        .unwrap();
+        fs::write(root.join("src/other.spec.ts"), "export const o = 1;").unwrap();
+
+        let config = Config::default();
+        let cache = CacheManager::new(&root);
+
+        let (g1, del1) = load_graph(&root, &config, &cache, false, false, false).unwrap();
+        assert_eq!(g1.file_count(), 3);
+        assert!(del1.is_empty());
+        assert!(cache.exists());
+
+        // Delete leaf.ts -> incremental update returns leaf.spec.ts as deleted dependent
+        fs::remove_file(root.join("src/leaf.ts")).unwrap();
+        let (g2, del2) = load_graph(&root, &config, &cache, false, false, false).unwrap();
+        assert_eq!(g2.file_count(), 2);
+        assert!(del2.contains(Path::new("src/leaf.spec.ts")));
+
+        // Changing config (e.g., expand_barrels = false) triggers ConfigMismatch rebuild
+        let mut config2 = config.clone();
+        config2.expand_barrels = false;
+        let (g3, del3) = load_graph(&root, &config2, &cache, false, false, false).unwrap();
+        assert_eq!(g3.file_count(), 2);
+        assert!(del3.is_empty());
+    }
+
+    #[test]
+    fn test_affected_preserves_config_expand_barrels_false_and_formats_json_and_threshold() {
+        let repo = init_git_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        // Write config with expandBarrels: false
+        fs::write(
+            root.join(".scopetestrc.json"),
+            r#"{"expandBarrels": false, "cacheEnabled": false}"#,
+        )
+        .unwrap();
+
+        fs::write(root.join("src/a.ts"), "export const a = 1;").unwrap();
+        fs::write(root.join("src/b.ts"), "export const b = 2;").unwrap();
+        fs::write(
+            root.join("src/index.ts"),
+            "export { a } from './a';\nexport { b } from './b';\n",
+        )
+        .unwrap();
+        // Imports ONLY `a`, through barrel `index.ts`.
+        // With expandBarrels=false, changing `b.ts` does NOT affect `t_a.spec.ts`,
+        // whereas changing `index.ts` DOES affect it. Wait: changing `a.ts` reaches `index.ts` -> `t_a.spec.ts`,
+        // AND changing `b.ts` also reaches `index.ts` -> `t_a.spec.ts` when expandBarrels=false!
+        fs::write(
+            root.join("src/t_a.spec.ts"),
+            "import { a } from './index'; export const t1 = a;",
+        )
+        .unwrap();
+        fs::write(root.join("src/t_b.spec.ts"), "export const t2 = 1;").unwrap();
+        fs::write(
+            root.join("src/types.ts"),
+            "export interface T { x: number }",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/t_type.spec.ts"),
+            "import type { T } from './types'; export type X = T;",
+        )
+        .unwrap();
+
+        git_cmd(&root, &["add", "."]);
+        git_cmd(&root, &["commit", "-m", "init"]);
+
+        // Modify b.ts: if config.expand_barrels=false was preserved (NOT overwritten!),
+        // t_a.spec.ts depends on index.ts which depends on b.ts, so t_a.spec.ts IS affected.
+        let args_barrel = AffectedArgs {
+            base: None,
+            since: None,
+            staged: false,
+            files: vec![PathBuf::from("src/b.ts")],
+            no_untracked: false,
+            format: "json".to_string(),
+            sources: false,
+            no_cache: true,
+            root: Some(root.clone()),
+            exec: None,
+            fail_fast: false,
+            batch_size: None,
+            threshold: None,
+            no_barrel_expand: false,
+            absolute: false,
+            ignore_type_imports: false,
+            verbose: false,
+            timings: false,
+        };
+        let prep = prepare_affected(&args_barrel).unwrap();
+        assert_eq!(prep.display_tests, vec![PathBuf::from("src/t_a.spec.ts")]);
+        assert!(prep.display_sources.contains(&PathBuf::from("src/b.ts")));
+        assert!(
+            prep.display_sources
+                .contains(&PathBuf::from("src/index.ts"))
+        );
+        // JSON must not duplicate tests into sources
+        assert_ne!(prep.display_tests, prep.display_sources);
+
+        // --ignore-type-imports filters out TypeOnly edge to t_type.spec.ts
+        let args_type = AffectedArgs {
+            files: vec![PathBuf::from("src/types.ts")],
+            ignore_type_imports: true,
+            ..args_barrel.clone()
+        };
+        let prep_type = prepare_affected(&args_type).unwrap();
+        assert!(prep_type.display_tests.is_empty());
+
+        // --threshold 0 forces all 3 tests sorted deterministically and sets trigger_reason
+        let args_thresh = AffectedArgs {
+            files: vec![PathBuf::from("src/b.ts")],
+            threshold: Some("0".to_string()),
+            ..args_barrel.clone()
+        };
+        let prep_thresh = prepare_affected(&args_thresh).unwrap();
+        assert_eq!(
+            prep_thresh.display_tests,
+            vec![
+                PathBuf::from("src/t_a.spec.ts"),
+                PathBuf::from("src/t_b.spec.ts"),
+                PathBuf::from("src/t_type.spec.ts"),
+            ]
+        );
+        assert!(
+            prep_thresh
+                .trigger_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with("Threshold exceeded:"))
+        );
+
+        // --absolute maps paths under root
+        let args_abs = AffectedArgs {
+            files: vec![PathBuf::from("src/b.ts")],
+            absolute: true,
+            ..args_barrel
+        };
+        let prep_abs = prepare_affected(&args_abs).unwrap();
+        assert_eq!(prep_abs.display_tests, vec![root.join("src/t_a.spec.ts")]);
+    }
+
+    #[test]
+    fn test_exec_validation_and_batch_execution() {
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+
+        let missing_placeholder =
+            execute_affected_command(&[PathBuf::from("a.spec.ts")], "echo hi", false, None, &root);
+        assert!(missing_placeholder.is_err());
+
+        let zero_batch = execute_affected_command(
+            &[PathBuf::from("a.spec.ts")],
+            "echo {}",
+            false,
+            Some(0),
+            &root,
+        );
+        assert!(zero_batch.is_err());
+
+        let empty = execute_affected_command(&[], "echo {}", false, None, &root).unwrap();
+        assert_eq!(empty, ExitCode::SUCCESS);
+
+        // Batch execution with special characters in file paths
+        let out_file = root.join("ran.txt");
+        let files = vec![
+            PathBuf::from("src/a.spec.ts"),
+            PathBuf::from("app/(auth)/[id]/page.spec.tsx"),
+            PathBuf::from("src/my file.spec.ts"),
+        ];
+        let cmd = format!("printf '%s\\n' {{}} >> \"{}\"", out_file.display());
+        let code = execute_affected_command(&files, &cmd, false, Some(2), &root).unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let content = fs::read_to_string(&out_file).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "src/a.spec.ts",
+                "app/(auth)/[id]/page.spec.tsx",
+                "src/my file.spec.ts",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_why_evaluation_and_barrel_find_filtering() {
+        let repo = init_git_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        fs::create_dir_all(root.join("src/empty_barrel")).unwrap();
+        fs::create_dir_all(root.join("src/real_barrel")).unwrap();
+
+        fs::write(root.join("src/real_barrel/util.ts"), "export const u = 1;").unwrap();
+        fs::write(
+            root.join("src/real_barrel/index.ts"),
+            "export { u } from './util';",
+        )
+        .unwrap();
+        // Empty barrel (export * from empty file => 0 re-exports)
+        fs::write(root.join("src/empty_barrel/empty.ts"), "").unwrap();
+        fs::write(
+            root.join("src/empty_barrel/index.ts"),
+            "export * from './empty';",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/app.spec.ts"),
+            "import { u } from './real_barrel'; export const t = u;",
+        )
+        .unwrap();
+
+        git_cmd(&root, &["add", "."]);
+        git_cmd(&root, &["commit", "-m", "init"]);
+
+        fs::write(root.join("src/real_barrel/util.ts"), "export const u = 2;").unwrap();
+
+        let why_args = WhyArgs {
+            test: PathBuf::from("src/app.spec.ts"),
+            base: Some("main".to_string()),
+            since: None,
+            staged: false,
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+            ignore_type_imports: false,
+            all: false,
+            format: "json".to_string(),
+        };
+        let evaluated = evaluate_why(&why_args).unwrap();
+        assert_eq!(evaluated.test_display, "src/app.spec.ts");
+        assert!(matches!(evaluated.result, WhyResult::Affected(_)));
+
+        let missing_why = WhyArgs {
+            test: PathBuf::from("src/missing.spec.ts"),
+            ..why_args
+        };
+        let evaluated_missing = evaluate_why(&missing_why).unwrap();
+        assert_eq!(evaluated_missing.result, WhyResult::NotInGraph);
+
+        // Barrel find filters out empty_barrel/index.ts which has 0 actual re-exports
+        let (_search_dir, barrels) = find_barrels_with_reexports(&root, None).unwrap();
+        assert_eq!(
+            barrels,
+            vec![BarrelFindEntry {
+                path: PathBuf::from("src/real_barrel/index.ts"),
+                re_exports: 1,
+                has_side_effects: false,
+            }]
+        );
     }
 }

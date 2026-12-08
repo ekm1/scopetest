@@ -1,42 +1,123 @@
 #!/usr/bin/env node
 
-const { execFileSync } = require('child_process');
+'use strict';
+
+const { spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
-const BINARIES = {
-  'darwin-arm64': 'scopetest-darwin-arm64',
-  'darwin-x64': 'scopetest-darwin-x64',
-  'linux-x64': 'scopetest-linux-x64',
-  'linux-arm64': 'scopetest-linux-arm64',
-  'win32-x64': 'scopetest-win32-x64.exe',
+const PLATFORMS = {
+  'darwin-arm64': {
+    packageName: '@scopetest-cli/darwin-arm64',
+    binaryName: 'scopetest-darwin-arm64',
+    exeName: 'scopetest',
+  },
+  'darwin-x64': {
+    packageName: '@scopetest-cli/darwin-x64',
+    binaryName: 'scopetest-darwin-x64',
+    exeName: 'scopetest',
+  },
+  'linux-x64-gnu': {
+    packageName: '@scopetest-cli/linux-x64-gnu',
+    binaryName: 'scopetest-linux-x64-gnu',
+    exeName: 'scopetest',
+  },
+  'linux-x64-musl': {
+    packageName: '@scopetest-cli/linux-x64-musl',
+    binaryName: 'scopetest-linux-x64-musl',
+    exeName: 'scopetest',
+  },
+  'linux-arm64-gnu': {
+    packageName: '@scopetest-cli/linux-arm64-gnu',
+    binaryName: 'scopetest-linux-arm64-gnu',
+    exeName: 'scopetest',
+  },
+  'linux-arm64-musl': {
+    packageName: '@scopetest-cli/linux-arm64-musl',
+    binaryName: 'scopetest-linux-arm64-musl',
+    exeName: 'scopetest',
+  },
+  'win32-x64': {
+    packageName: '@scopetest-cli/win32-x64',
+    binaryName: 'scopetest-win32-x64.exe',
+    exeName: 'scopetest.exe',
+  },
 };
 
+function isMusl() {
+  try {
+    const glibc = process.report?.getReport?.()?.header?.glibcVersionRuntime;
+    if (glibc) {
+      return false;
+    }
+  } catch {
+    // Ignore report errors and fall back to filesystem check
+  }
+
+  try {
+    return fs.readdirSync('/lib').some((entry) => entry.startsWith('ld-musl-'));
+  } catch {
+    return false;
+  }
+}
+
+function getPlatformKey() {
+  const { platform, arch } = process;
+  if (platform === 'linux') {
+    return `linux-${arch}-${isMusl() ? 'musl' : 'gnu'}`;
+  }
+  return `${platform}-${arch}`;
+}
+
 function getBinaryPath() {
-  const key = `${process.platform}-${process.arch}`;
-  const binaryName = BINARIES[key];
+  const platformKey = getPlatformKey();
+  const platformInfo = PLATFORMS[platformKey];
 
-  if (!binaryName) {
-    console.error(`Unsupported platform: ${process.platform}-${process.arch}`);
-    console.error('Supported: darwin-arm64, darwin-x64, linux-x64, linux-arm64, win32-x64');
+  if (!platformInfo) {
+    console.error(`Unsupported platform: ${platformKey}`);
+    console.error(`Supported: ${Object.keys(PLATFORMS).join(', ')}`);
     process.exit(1);
   }
 
-  const binaryPath = path.join(__dirname, '..', 'binaries', binaryName);
-  
-  if (!fs.existsSync(binaryPath)) {
-    console.error(`Binary not found: ${binaryPath}`);
-    console.error('Try reinstalling: npm install scopetest');
-    process.exit(1);
+  const { packageName, binaryName, exeName } = platformInfo;
+
+  for (const specifier of [`${packageName}/bin/${exeName}`, `${packageName}/${exeName}`, packageName]) {
+    try {
+      const resolved = require.resolve(specifier);
+      if (fs.existsSync(resolved)) {
+        return resolved;
+      }
+    } catch {
+      // Optional platform package not installed; fall back to bundled binary
+    }
   }
 
-  return binaryPath;
+  const fallbackPath = path.join(__dirname, '..', 'binaries', binaryName);
+  if (fs.existsSync(fallbackPath)) {
+    return fallbackPath;
+  }
+
+  console.error(`Binary not found for platform ${platformKey}: ${fallbackPath}`);
+  console.error('Try reinstalling: npm install -g scopetest-cli');
+  process.exit(1);
 }
 
 const binary = getBinaryPath();
+const result = spawnSync(binary, process.argv.slice(2), { stdio: 'inherit' });
 
-try {
-  execFileSync(binary, process.argv.slice(2), { stdio: 'inherit' });
-} catch (err) {
-  process.exit(err.status || 1);
+if (result.error) {
+  console.error(`Failed to execute scopetest binary (${binary}): ${result.error.message}`);
+  process.exit(1);
 }
+
+if (result.signal) {
+  try {
+    process.removeAllListeners(result.signal);
+    process.kill(process.pid, result.signal);
+  } catch {
+    // Fall through if signal cannot be re-raised on this platform
+  }
+  process.exit(1);
+}
+
+process.exit(result.status ?? 1);
