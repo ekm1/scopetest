@@ -9,8 +9,10 @@ use clap::{Args, Parser, Subcommand};
 use ignore::WalkBuilder;
 use serde::Serialize;
 
-use scopetest::ChangedSymbols;
-use scopetest::affected::{AffectedTestFinder, FindOptions, WhyResult, compute_changed_symbols};
+use scopetest::affected::{
+    AffectedResult, AffectedTestFinder, FindOptions, WhyResult, compute_changed_symbols,
+};
+use scopetest::analytics::{self, GraphStats};
 use scopetest::barrel::{BarrelAnalyzer, BarrelRewriter, BarrelViolation, RewriteResult};
 use scopetest::builder::GraphBuilder;
 use scopetest::cache::{CacheError, CacheManager};
@@ -21,6 +23,9 @@ use scopetest::graph::{DependencyGraph, NodeKind};
 use scopetest::invalidation::evaluate_invalidation;
 use scopetest::output::{OutputFormat, OutputFormatter};
 use scopetest::resolver::PathResolver;
+use scopetest::shard::{self, ShardSpec, TestOrder, TimingData};
+use scopetest::watch::{self, WatchOptions};
+use scopetest::workspace;
 
 #[cfg(windows)]
 const MAX_CMD_LEN: usize = 6_000;
@@ -111,6 +116,26 @@ struct AffectedArgs {
     #[arg(long)]
     symbol_level: bool,
 
+    /// Order of affected tests: alpha or distance (default: distance with --exec, else alpha)
+    #[arg(long, value_name = "ORDER")]
+    order: Option<String>,
+
+    /// Split affected tests into CI shard K/N (1-indexed, e.g. 1/4)
+    #[arg(long, value_name = "K/N")]
+    shard: Option<String>,
+
+    /// Path to Jest JSON or JUnit XML timing report for duration-balanced sharding
+    #[arg(long, value_name = "PATH", aliases = ["junit", "jest-timings"])]
+    timing_report: Option<PathBuf>,
+
+    /// Output affected workspace package names instead of file paths
+    #[arg(long)]
+    packages: bool,
+
+    /// Execute workspace-specific test runners configured in .scopetestrc.json ("runners")
+    #[arg(long, conflicts_with = "exec")]
+    run_workspace_runners: bool,
+
     /// Print verbose diagnostics to stderr
     #[arg(long)]
     verbose: bool,
@@ -157,7 +182,7 @@ struct WhyArgs {
     #[arg(long)]
     all: bool,
 
-    /// Output format: text or json
+    /// Output format: text, json, or mermaid
     #[arg(short, long, default_value = "text", value_name = "FMT")]
     format: String,
 }
@@ -263,6 +288,127 @@ struct VerifyArgs {
     format: String,
 }
 
+#[derive(Args, Debug, Clone)]
+struct StatsArgs {
+    /// Maximum number of top entries to show for blast radius and barrels
+    #[arg(long, default_value_t = 10, value_name = "N")]
+    top: usize,
+
+    /// Output format: text or json
+    #[arg(short, long, default_value = "text", value_name = "FMT")]
+    format: String,
+
+    /// Project root directory
+    #[arg(short, long, value_name = "PATH")]
+    root: Option<PathBuf>,
+
+    /// Disable cache
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Disable barrel import expansion
+    #[arg(long)]
+    no_barrel_expand: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct GraphArgs {
+    /// Output format: dot, mermaid, or json
+    #[arg(short, long, default_value = "mermaid", value_name = "FMT")]
+    format: String,
+
+    /// Maximum number of nodes to include in the exported graph
+    #[arg(long, value_name = "N")]
+    max_nodes: Option<usize>,
+
+    /// Project root directory
+    #[arg(short, long, value_name = "PATH")]
+    root: Option<PathBuf>,
+
+    /// Disable cache
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Disable barrel import expansion
+    #[arg(long)]
+    no_barrel_expand: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct ImpactArgs {
+    /// Git reference to compare against (branch, commit, tag)
+    #[arg(short, long, value_name = "REF")]
+    base: Option<String>,
+
+    /// Find changes since this commit (commit..HEAD range)
+    #[arg(long, value_name = "REF", conflicts_with = "base")]
+    since: Option<String>,
+
+    /// Detect only staged git changes
+    #[arg(long, conflicts_with_all = ["base", "since"])]
+    staged: bool,
+
+    /// Explicitly specify changed files instead of querying git
+    #[arg(
+        long,
+        num_args = 1..,
+        value_name = "PATH",
+        conflicts_with_all = ["base", "since", "staged"]
+    )]
+    files: Vec<PathBuf>,
+
+    /// Exclude untracked files from git change detection
+    #[arg(long)]
+    no_untracked: bool,
+
+    /// Project root directory
+    #[arg(short, long, value_name = "PATH")]
+    root: Option<PathBuf>,
+
+    /// Disable cache
+    #[arg(long)]
+    no_cache: bool,
+
+    /// Disable barrel import expansion
+    #[arg(long)]
+    no_barrel_expand: bool,
+
+    /// Ignore type-only imports when propagating affected files
+    #[arg(long)]
+    ignore_type_imports: bool,
+
+    /// Enable intra-file symbol-level change analysis
+    #[arg(long)]
+    symbol_level: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+struct WatchArgs {
+    /// Execute command with {} replaced by affected test files
+    #[arg(short = 'x', long, value_name = "CMD")]
+    exec: Option<String>,
+
+    /// Debounce window in milliseconds before running an incremental update
+    #[arg(long, default_value_t = 150, value_name = "MS")]
+    debounce_ms: u64,
+
+    /// Project root directory
+    #[arg(short, long, value_name = "PATH")]
+    root: Option<PathBuf>,
+
+    /// Disable barrel import expansion
+    #[arg(long)]
+    no_barrel_expand: bool,
+
+    /// Ignore type-only imports when propagating affected files
+    #[arg(long)]
+    ignore_type_imports: bool,
+
+    /// Print verbose diagnostics to stderr
+    #[arg(long)]
+    verbose: bool,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Find tests affected by changes
@@ -300,6 +446,18 @@ enum Commands {
 
     /// Verify predicted affected tests against a baseline test list or command
     Verify(VerifyArgs),
+
+    /// Analyze dependency graph statistics, blast radius, cycles, and orphans
+    Stats(StatsArgs),
+
+    /// Export the dependency graph in DOT, Mermaid, or JSON format
+    Graph(GraphArgs),
+
+    /// Generate a PR-ready Markdown impact report for current changes
+    Impact(ImpactArgs),
+
+    /// Watch for file changes and incrementally report or run affected tests
+    Watch(WatchArgs),
 }
 
 #[derive(Subcommand)]
@@ -395,6 +553,46 @@ impl std::str::FromStr for TextJsonFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhyFormat {
+    Text,
+    Json,
+    Mermaid,
+}
+
+impl std::str::FromStr for WhyFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "text" => Ok(Self::Text),
+            "json" => Ok(Self::Json),
+            "mermaid" => Ok(Self::Mermaid),
+            _ => Err(format!("Unknown format: {s}. Use: text, json, mermaid")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphExportFormat {
+    Dot,
+    Mermaid,
+    Json,
+}
+
+impl std::str::FromStr for GraphExportFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s.trim().to_lowercase().as_str() {
+            "dot" | "graphviz" => Ok(Self::Dot),
+            "mermaid" => Ok(Self::Mermaid),
+            "json" => Ok(Self::Json),
+            _ => Err(format!("Unknown format: {s}. Use: dot, mermaid, json")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct WhyJsonOutput {
     test: String,
@@ -417,13 +615,17 @@ struct EvaluatedInspect {
 
 struct PreparedAffected {
     root: PathBuf,
+    config: Config,
     output_format: OutputFormat,
+    raw_tests: Vec<PathBuf>,
     display_tests: Vec<PathBuf>,
     display_sources: Vec<PathBuf>,
+    display_distances: HashMap<PathBuf, usize>,
     total_tests: usize,
     total_sources: usize,
     trigger_reason: Option<String>,
     top_drivers: Vec<(PathBuf, usize)>,
+    packages: Vec<String>,
 }
 
 struct EvaluatedWhy {
@@ -455,6 +657,10 @@ fn main() -> ExitCode {
         Commands::Doctor(args) => run_doctor(&args),
         Commands::Inspect(args) => run_inspect(&args),
         Commands::Verify(args) => run_verify(&args),
+        Commands::Stats(args) => run_stats(&args),
+        Commands::Graph(args) => run_graph(&args),
+        Commands::Impact(args) => run_impact(&args),
+        Commands::Watch(args) => run_watch(&args),
     };
 
     match result {
@@ -783,53 +989,19 @@ fn format_paths_for_output(paths: &[PathBuf], root: &Path, absolute: bool) -> Ve
     }
 }
 
-fn compute_top_drivers(
-    finder: &AffectedTestFinder<'_>,
-    changes: &ChangeSet,
-    ignore_type_only: bool,
-    changed_symbols: &HashMap<PathBuf, ChangedSymbols>,
-    root: &Path,
-    absolute: bool,
-) -> Vec<(PathBuf, usize)> {
-    let opts = FindOptions {
-        ignore_type_only,
-        changed_symbols: changed_symbols.clone(),
-        ..Default::default()
-    };
-    let mut seen = HashSet::new();
-    let mut drivers = Vec::new();
-
-    for changed_path in changes
-        .all_changed()
-        .into_iter()
-        .chain(changes.all_deleted_or_renamed_old())
-    {
-        if !seen.insert(changed_path.clone()) {
-            continue;
-        }
-        let single = ChangeSet {
-            modified: vec![changed_path.clone()],
-            ..Default::default()
-        };
-        let res = finder.find_affected_with_options(&single, &opts);
-        if !res.tests.is_empty() {
-            let display_path = if absolute && !changed_path.is_absolute() {
-                root.join(&changed_path)
-            } else {
-                changed_path
-            };
-            drivers.push((display_path, res.tests.len()));
-        }
-    }
-
-    drivers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    drivers.truncate(10);
-    drivers
-}
-
 fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
     let output_format: OutputFormat = args.format.parse().map_err(anyhow::Error::msg)?;
     let threshold_spec = args.threshold.as_deref().map(parse_threshold).transpose()?;
+    let test_order: TestOrder = match args.order.as_deref() {
+        Some(raw) => raw.parse().map_err(anyhow::Error::msg)?,
+        None if args.exec.is_some() || args.run_workspace_runners => TestOrder::Distance,
+        None => TestOrder::Alpha,
+    };
+    let shard_spec: Option<ShardSpec> = args
+        .shard
+        .as_deref()
+        .map(|s| s.parse::<ShardSpec>().map_err(anyhow::Error::msg))
+        .transpose()?;
 
     if let Some(ref cmd_template) = args.exec
         && !cmd_template.contains("{}")
@@ -1000,31 +1172,174 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
         }
     }
 
+    result.tests = shard::order_tests(&result.tests, &result.distances, test_order);
+
+    if let Some(spec) = shard_spec {
+        let timing_data = if let Some(ref timing_path) = args.timing_report {
+            let cwd = std::env::current_dir()?;
+            let resolved = resolve_existing_or_root_path(&root, &cwd, timing_path);
+            Some(TimingData::from_file(&resolved, &root).map_err(anyhow::Error::msg)?)
+        } else {
+            None
+        };
+        result.tests = shard::shard_tests(&result.tests, spec, timing_data.as_ref());
+    }
+
+    let workspaces = workspace::discover_workspaces(&root, builder.resolver());
+    let mut package_files = Vec::with_capacity(result.tests.len() + result.sources.len());
+    package_files.extend(result.tests.iter().cloned());
+    package_files.extend(result.sources.iter().cloned());
+    let packages: Vec<String> = workspace::map_affected_packages(&package_files, &workspaces)
+        .into_iter()
+        .map(|ws| ws.name.clone())
+        .collect();
+
+    let raw_tests = result.tests.clone();
     let display_tests = format_paths_for_output(&result.tests, &root, args.absolute);
     let display_sources = format_paths_for_output(&result.sources, &root, args.absolute);
-    let top_drivers = if output_format == OutputFormat::Markdown && args.exec.is_none() {
-        compute_top_drivers(
-            &finder,
-            &changes,
+    let display_distances: HashMap<PathBuf, usize> = if args.absolute {
+        result
+            .distances
+            .into_iter()
+            .map(|(p, d)| {
+                let key = if p.is_absolute() { p } else { root.join(p) };
+                (key, d)
+            })
+            .collect()
+    } else {
+        result.distances
+    };
+
+    let top_drivers = if output_format == OutputFormat::Markdown
+        && args.exec.is_none()
+        && !args.run_workspace_runners
+    {
+        let changed_paths: Vec<PathBuf> = changes
+            .all_changed()
+            .into_iter()
+            .chain(changes.all_deleted_or_renamed_old())
+            .collect();
+        let mut drivers = analytics::compute_change_drivers(
+            &graph,
+            &changed_paths,
             ignore_type_only,
             &options.changed_symbols,
-            &root,
-            args.absolute,
-        )
+        );
+        drivers.truncate(10);
+        if args.absolute {
+            drivers
+                .into_iter()
+                .map(|(p, count)| {
+                    let display_path = if p.is_absolute() { p } else { root.join(p) };
+                    (display_path, count)
+                })
+                .collect()
+        } else {
+            drivers
+        }
     } else {
         Vec::new()
     };
 
     Ok(PreparedAffected {
         root,
+        config,
         output_format,
+        raw_tests,
         display_tests,
         display_sources,
+        display_distances,
         total_tests,
         total_sources,
         trigger_reason: result.trigger_reason,
         top_drivers,
+        packages,
     })
+}
+
+fn format_affected_markdown(prepared: &PreparedAffected) -> String {
+    let impact_result = AffectedResult {
+        tests: prepared.display_tests.clone(),
+        sources: prepared.display_sources.clone(),
+        distances: prepared.display_distances.clone(),
+        trigger_reason: prepared.trigger_reason.clone(),
+    };
+    analytics::format_impact_markdown(
+        &impact_result,
+        prepared.total_tests,
+        prepared.total_sources,
+        &prepared.top_drivers,
+    )
+}
+
+fn execute_workspace_runners(
+    raw_tests: &[PathBuf],
+    runners: &HashMap<String, String>,
+    fail_fast: bool,
+    batch_size: Option<usize>,
+    absolute: bool,
+    root: &Path,
+) -> Result<ExitCode> {
+    if batch_size == Some(0) {
+        bail!("--batch-size must be greater than 0");
+    }
+
+    if raw_tests.is_empty() {
+        eprintln!("No affected tests found.");
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let (groups, unmatched) = workspace::group_tests_by_runner(raw_tests, runners);
+
+    if groups.is_empty() {
+        if !unmatched.is_empty() {
+            eprintln!(
+                "Warning: No configured workspace runners matched {} affected test(s):",
+                unmatched.len()
+            );
+            for test in &unmatched {
+                eprintln!("  - {}", test.display());
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if !unmatched.is_empty() {
+        eprintln!(
+            "Warning: {} affected test(s) did not match any configured workspace runner:",
+            unmatched.len()
+        );
+        for test in &unmatched {
+            eprintln!("  - {}", test.display());
+        }
+    }
+
+    let mut first_failure: Option<ExitCode> = None;
+    for group in &groups {
+        let group_files = format_paths_for_output(&group.tests, root, absolute);
+        let cmd_template = if group.command_template.contains("{}") {
+            group.command_template.clone()
+        } else {
+            format!("{} {{}}", group.command_template)
+        };
+        eprintln!(
+            "Running workspace runner for '{}' ({} test(s))...",
+            group.pattern,
+            group_files.len()
+        );
+        let code =
+            execute_affected_command(&group_files, &cmd_template, fail_fast, batch_size, root)?;
+        if code != ExitCode::SUCCESS {
+            if fail_fast {
+                return Ok(code);
+            }
+            if first_failure.is_none() {
+                first_failure = Some(code);
+            }
+        }
+    }
+
+    Ok(first_failure.unwrap_or(ExitCode::SUCCESS))
 }
 
 fn run_affected(args: &AffectedArgs) -> Result<ExitCode> {
@@ -1050,7 +1365,24 @@ fn run_affected(args: &AffectedArgs) -> Result<ExitCode> {
         return Ok(code);
     }
 
+    if args.run_workspace_runners {
+        let code = execute_workspace_runners(
+            &prepared.raw_tests,
+            &prepared.config.runners,
+            args.fail_fast,
+            args.batch_size,
+            args.absolute,
+            &prepared.root,
+        )?;
+        if args.timings {
+            eprintln!("[timing] total: {:.2?}", total_start.elapsed());
+        }
+        return Ok(code);
+    }
+
     let output = match prepared.output_format {
+        OutputFormat::Paths if args.packages => prepared.packages.join(" "),
+        OutputFormat::List if args.packages => prepared.packages.join("\n"),
         OutputFormat::Paths => OutputFormatter::format_paths(target_files),
         OutputFormat::List => OutputFormatter::format_list(target_files),
         OutputFormat::Json => OutputFormatter::format_json(
@@ -1059,16 +1391,9 @@ fn run_affected(args: &AffectedArgs) -> Result<ExitCode> {
             prepared.total_tests,
             prepared.total_sources,
             prepared.trigger_reason,
-            Vec::new(),
+            prepared.packages,
         ),
-        OutputFormat::Markdown => OutputFormatter::format_markdown(
-            &prepared.display_tests,
-            &prepared.display_sources,
-            prepared.total_tests,
-            prepared.total_sources,
-            prepared.trigger_reason.as_deref(),
-            &prepared.top_drivers,
-        ),
+        OutputFormat::Markdown => format_affected_markdown(&prepared),
     };
 
     if !output.is_empty() {
@@ -1304,12 +1629,12 @@ fn evaluate_why(args: &WhyArgs) -> Result<EvaluatedWhy> {
 }
 
 fn run_why(args: &WhyArgs) -> Result<ExitCode> {
-    let output_format: TextJsonFormat = args.format.parse().map_err(anyhow::Error::msg)?;
+    let output_format: WhyFormat = args.format.parse().map_err(anyhow::Error::msg)?;
     let evaluated = evaluate_why(args)?;
 
     match evaluated.result {
         WhyResult::NotInGraph => {
-            if output_format == TextJsonFormat::Json {
+            if output_format == WhyFormat::Json {
                 let json = WhyJsonOutput {
                     test: evaluated.test_display,
                     in_graph: false,
@@ -1326,7 +1651,7 @@ fn run_why(args: &WhyArgs) -> Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
         WhyResult::NotAffected => {
-            if output_format == TextJsonFormat::Json {
+            if output_format == WhyFormat::Json {
                 let json = WhyJsonOutput {
                     test: evaluated.test_display,
                     in_graph: true,
@@ -1352,37 +1677,43 @@ fn run_why(args: &WhyArgs) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         WhyResult::Affected(paths) => {
-            if output_format == TextJsonFormat::Json {
-                let json_paths = paths
-                    .iter()
-                    .map(|p| {
-                        p.chain
-                            .iter()
-                            .map(|node| node.to_string_lossy().into_owned())
-                            .collect()
-                    })
-                    .collect();
-                let json = WhyJsonOutput {
-                    test: evaluated.test_display,
-                    in_graph: true,
-                    affected: true,
-                    paths: json_paths,
-                };
-                println!("{}", serde_json::to_string_pretty(&json)?);
-            } else {
-                println!(
-                    "Test '{}' IS affected by changes.\n",
-                    evaluated.test_display
-                );
-                if args.all {
-                    println!("Dependency paths ({} found):\n", paths.len());
-                    for (i, path) in paths.iter().enumerate() {
-                        println!("  {}. {}", i + 1, path.format());
+            match output_format {
+                WhyFormat::Json => {
+                    let json_paths = paths
+                        .iter()
+                        .map(|p| {
+                            p.chain
+                                .iter()
+                                .map(|node| node.to_string_lossy().into_owned())
+                                .collect()
+                        })
+                        .collect();
+                    let json = WhyJsonOutput {
+                        test: evaluated.test_display,
+                        in_graph: true,
+                        affected: true,
+                        paths: json_paths,
+                    };
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                }
+                WhyFormat::Mermaid => {
+                    print!("{}", analytics::export_why_mermaid(&paths));
+                }
+                WhyFormat::Text => {
+                    println!(
+                        "Test '{}' IS affected by changes.\n",
+                        evaluated.test_display
+                    );
+                    if args.all {
+                        println!("Dependency paths ({} found):\n", paths.len());
+                        for (i, path) in paths.iter().enumerate() {
+                            println!("  {}. {}", i + 1, path.format());
+                        }
+                    } else if let Some(path) = paths.first() {
+                        println!("Shortest dependency path:\n");
+                        println!("  {}", path.format());
+                        println!("\nUse --all to see all paths.");
                     }
-                } else if let Some(path) = paths.first() {
-                    println!("Shortest dependency path:\n");
-                    println!("  {}", path.format());
-                    println!("\nUse --all to see all paths.");
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -1896,6 +2227,11 @@ fn evaluate_verify(args: &VerifyArgs) -> Result<VerifyReport> {
         absolute: false,
         ignore_type_imports: args.ignore_type_imports,
         symbol_level: args.symbol_level,
+        order: None,
+        shard: None,
+        timing_report: None,
+        packages: false,
+        run_workspace_runners: false,
         verbose: false,
         timings: false,
     };
@@ -1952,6 +2288,114 @@ fn run_verify(args: &VerifyArgs) -> Result<ExitCode> {
     } else {
         Ok(ExitCode::FAILURE)
     }
+}
+
+fn evaluate_stats(args: &StatsArgs) -> Result<GraphStats> {
+    let root = get_root(args.root.clone());
+    let mut config = Config::load(&root)?;
+    if args.no_barrel_expand {
+        config.expand_barrels = false;
+    }
+    let cache = CacheManager::new(&root);
+    let (graph, _) = load_graph(&root, &config, &cache, args.no_cache, false, false)?;
+    Ok(analytics::compute_graph_stats(&graph, args.top))
+}
+
+fn run_stats(args: &StatsArgs) -> Result<ExitCode> {
+    let output_format: TextJsonFormat = args.format.parse().map_err(anyhow::Error::msg)?;
+    let stats = evaluate_stats(args)?;
+
+    match output_format {
+        TextJsonFormat::Text => print!("{}", analytics::format_stats_text(&stats)),
+        TextJsonFormat::Json => println!("{}", serde_json::to_string_pretty(&stats)?),
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn evaluate_graph_export(args: &GraphArgs) -> Result<String> {
+    let output_format: GraphExportFormat = args.format.parse().map_err(anyhow::Error::msg)?;
+    let root = get_root(args.root.clone());
+    let mut config = Config::load(&root)?;
+    if args.no_barrel_expand {
+        config.expand_barrels = false;
+    }
+    let cache = CacheManager::new(&root);
+    let (graph, _) = load_graph(&root, &config, &cache, args.no_cache, false, false)?;
+
+    let rendered = match output_format {
+        GraphExportFormat::Dot => analytics::export_dot(&graph, None, args.max_nodes),
+        GraphExportFormat::Mermaid => analytics::export_mermaid(&graph, None, args.max_nodes),
+        GraphExportFormat::Json => {
+            let mut json = analytics::export_graph_json(&graph, None, args.max_nodes);
+            json.push('\n');
+            json
+        }
+    };
+    Ok(rendered)
+}
+
+fn run_graph(args: &GraphArgs) -> Result<ExitCode> {
+    let rendered = evaluate_graph_export(args)?;
+    print!("{rendered}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn evaluate_impact(args: &ImpactArgs) -> Result<String> {
+    let affected_args = AffectedArgs {
+        base: args.base.clone(),
+        since: args.since.clone(),
+        staged: args.staged,
+        files: args.files.clone(),
+        no_untracked: args.no_untracked,
+        format: "markdown".to_string(),
+        sources: false,
+        no_cache: args.no_cache,
+        root: args.root.clone(),
+        exec: None,
+        fail_fast: false,
+        batch_size: None,
+        threshold: None,
+        no_barrel_expand: args.no_barrel_expand,
+        absolute: false,
+        ignore_type_imports: args.ignore_type_imports,
+        symbol_level: args.symbol_level,
+        order: None,
+        shard: None,
+        timing_report: None,
+        packages: false,
+        run_workspace_runners: false,
+        verbose: false,
+        timings: false,
+    };
+    let prepared = prepare_affected(&affected_args)?;
+    Ok(format_affected_markdown(&prepared))
+}
+
+fn run_impact(args: &ImpactArgs) -> Result<ExitCode> {
+    let report = evaluate_impact(args)?;
+    print!("{report}");
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_watch(args: &WatchArgs) -> Result<ExitCode> {
+    let root = get_root(args.root.clone());
+    let mut config = Config::load(&root)?;
+    if args.no_barrel_expand {
+        config.expand_barrels = false;
+    }
+    let ignore_type_only = config.ignore_type_imports || args.ignore_type_imports;
+
+    watch::run_watch(WatchOptions {
+        root,
+        config,
+        exec: args.exec.clone(),
+        debounce_ms: args.debounce_ms,
+        ignore_type_only,
+        verbose: args.verbose,
+    })?;
+
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -2301,6 +2745,11 @@ mod tests {
             absolute: false,
             ignore_type_imports: false,
             symbol_level: false,
+            order: None,
+            shard: None,
+            timing_report: None,
+            packages: false,
+            run_workspace_runners: false,
             verbose: false,
             timings: false,
         };
@@ -2675,6 +3124,11 @@ mod tests {
             absolute: false,
             ignore_type_imports: false,
             symbol_level: false,
+            order: None,
+            shard: None,
+            timing_report: None,
+            packages: false,
+            run_workspace_runners: false,
             verbose: false,
             timings: false,
         };
@@ -3064,5 +3518,557 @@ mod tests {
         // Second rewrite run finds no remaining barrel imports
         let second_results = evaluate_barrel_rewrite(&root, None, false).unwrap();
         assert!(second_results.is_empty());
+    }
+
+    #[test]
+    fn test_cli_parsing_phase4_flags_subcommands_and_conflicts() {
+        // `affected` Phase 4 flags
+        let aff_cli = Cli::try_parse_from([
+            "scopetest",
+            "affected",
+            "--order",
+            "distance",
+            "--shard",
+            "2/4",
+            "--timing-report",
+            "junit.xml",
+            "--packages",
+            "--timings",
+        ])
+        .unwrap();
+        match aff_cli.command {
+            Commands::Affected(args) => {
+                assert_eq!(args.order.as_deref(), Some("distance"));
+                assert_eq!(args.shard.as_deref(), Some("2/4"));
+                assert_eq!(args.timing_report, Some(PathBuf::from("junit.xml")));
+                assert!(args.packages);
+                assert!(!args.run_workspace_runners);
+                assert!(args.timings);
+            }
+            _ => panic!("expected Affected command"),
+        }
+
+        // `--timing-report` aliases: `--junit` and `--jest-timings`
+        let junit_cli =
+            Cli::try_parse_from(["scopetest", "affected", "--junit", "reports/junit.xml"]).unwrap();
+        match junit_cli.command {
+            Commands::Affected(args) => {
+                assert_eq!(args.timing_report, Some(PathBuf::from("reports/junit.xml")));
+            }
+            _ => panic!("expected Affected command"),
+        }
+
+        let jest_cli = Cli::try_parse_from([
+            "scopetest",
+            "affected",
+            "--jest-timings",
+            "reports/jest.json",
+        ])
+        .unwrap();
+        match jest_cli.command {
+            Commands::Affected(args) => {
+                assert_eq!(args.timing_report, Some(PathBuf::from("reports/jest.json")));
+            }
+            _ => panic!("expected Affected command"),
+        }
+
+        // `--run-workspace-runners` and conflict with `--exec`
+        let runner_cli =
+            Cli::try_parse_from(["scopetest", "affected", "--run-workspace-runners"]).unwrap();
+        match runner_cli.command {
+            Commands::Affected(args) => {
+                assert!(args.run_workspace_runners);
+                assert!(args.exec.is_none());
+            }
+            _ => panic!("expected Affected command"),
+        }
+
+        let err = Cli::try_parse_from([
+            "scopetest",
+            "affected",
+            "--run-workspace-runners",
+            "--exec",
+            "npx vitest run {}",
+        ])
+        .err()
+        .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        // `why -f mermaid`
+        let why_mermaid =
+            Cli::try_parse_from(["scopetest", "why", "src/a.spec.ts", "-f", "mermaid"]).unwrap();
+        match why_mermaid.command {
+            Commands::Why(args) => {
+                assert_eq!(args.test, PathBuf::from("src/a.spec.ts"));
+                assert_eq!(args.format, "mermaid");
+            }
+            _ => panic!("expected Why command"),
+        }
+
+        // `stats` defaults and custom flags
+        let stats_default = Cli::try_parse_from(["scopetest", "stats"]).unwrap();
+        match stats_default.command {
+            Commands::Stats(args) => {
+                assert_eq!(args.top, 10);
+                assert_eq!(args.format, "text");
+                assert!(args.root.is_none());
+                assert!(!args.no_cache);
+                assert!(!args.no_barrel_expand);
+            }
+            _ => panic!("expected Stats command"),
+        }
+
+        let stats_custom = Cli::try_parse_from([
+            "scopetest",
+            "stats",
+            "--top",
+            "5",
+            "-f",
+            "json",
+            "-r",
+            "/tmp/project",
+            "--no-cache",
+            "--no-barrel-expand",
+        ])
+        .unwrap();
+        match stats_custom.command {
+            Commands::Stats(args) => {
+                assert_eq!(args.top, 5);
+                assert_eq!(args.format, "json");
+                assert_eq!(args.root, Some(PathBuf::from("/tmp/project")));
+                assert!(args.no_cache);
+                assert!(args.no_barrel_expand);
+            }
+            _ => panic!("expected Stats command"),
+        }
+
+        // `graph` defaults and custom flags
+        let graph_default = Cli::try_parse_from(["scopetest", "graph"]).unwrap();
+        match graph_default.command {
+            Commands::Graph(args) => {
+                assert_eq!(args.format, "mermaid");
+                assert!(args.max_nodes.is_none());
+                assert!(args.root.is_none());
+                assert!(!args.no_cache);
+                assert!(!args.no_barrel_expand);
+            }
+            _ => panic!("expected Graph command"),
+        }
+
+        let graph_custom = Cli::try_parse_from([
+            "scopetest",
+            "graph",
+            "-f",
+            "dot",
+            "--max-nodes",
+            "25",
+            "-r",
+            "/tmp/project",
+            "--no-cache",
+            "--no-barrel-expand",
+        ])
+        .unwrap();
+        match graph_custom.command {
+            Commands::Graph(args) => {
+                assert_eq!(args.format, "dot");
+                assert_eq!(args.max_nodes, Some(25));
+                assert_eq!(args.root, Some(PathBuf::from("/tmp/project")));
+                assert!(args.no_cache);
+                assert!(args.no_barrel_expand);
+            }
+            _ => panic!("expected Graph command"),
+        }
+
+        // `impact` defaults, custom flags, and conflicts
+        let impact_cli = Cli::try_parse_from([
+            "scopetest",
+            "impact",
+            "--files",
+            "src/a.ts",
+            "src/b.ts",
+            "--no-untracked",
+            "-r",
+            "/tmp/project",
+            "--no-cache",
+            "--no-barrel-expand",
+            "--ignore-type-imports",
+            "--symbol-level",
+        ])
+        .unwrap();
+        match impact_cli.command {
+            Commands::Impact(args) => {
+                assert_eq!(
+                    args.files,
+                    vec![PathBuf::from("src/a.ts"), PathBuf::from("src/b.ts")]
+                );
+                assert!(args.no_untracked);
+                assert_eq!(args.root, Some(PathBuf::from("/tmp/project")));
+                assert!(args.no_cache);
+                assert!(args.no_barrel_expand);
+                assert!(args.ignore_type_imports);
+                assert!(args.symbol_level);
+            }
+            _ => panic!("expected Impact command"),
+        }
+
+        let err =
+            Cli::try_parse_from(["scopetest", "impact", "--base", "main", "--since", "HEAD~1"])
+                .err()
+                .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        let err = Cli::try_parse_from(["scopetest", "impact", "--staged", "--base", "main"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        let err = Cli::try_parse_from(["scopetest", "impact", "--files", "a.ts", "--staged"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+
+        // `watch` defaults and custom flags
+        let watch_default = Cli::try_parse_from(["scopetest", "watch"]).unwrap();
+        match watch_default.command {
+            Commands::Watch(args) => {
+                assert!(args.exec.is_none());
+                assert_eq!(args.debounce_ms, 150);
+                assert!(args.root.is_none());
+                assert!(!args.no_barrel_expand);
+                assert!(!args.ignore_type_imports);
+                assert!(!args.verbose);
+            }
+            _ => panic!("expected Watch command"),
+        }
+
+        let watch_custom = Cli::try_parse_from([
+            "scopetest",
+            "watch",
+            "-x",
+            "npx vitest run {}",
+            "--debounce-ms",
+            "300",
+            "-r",
+            "/tmp/project",
+            "--no-barrel-expand",
+            "--ignore-type-imports",
+            "--verbose",
+        ])
+        .unwrap();
+        match watch_custom.command {
+            Commands::Watch(args) => {
+                assert_eq!(args.exec.as_deref(), Some("npx vitest run {}"));
+                assert_eq!(args.debounce_ms, 300);
+                assert_eq!(args.root, Some(PathBuf::from("/tmp/project")));
+                assert!(args.no_barrel_expand);
+                assert!(args.ignore_type_imports);
+                assert!(args.verbose);
+            }
+            _ => panic!("expected Watch command"),
+        }
+    }
+
+    #[test]
+    fn test_prepare_affected_order_shard_timing_packages_and_workspace_runners() {
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"mono","workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("packages/core/src")).unwrap();
+        fs::create_dir_all(root.join("packages/web/src")).unwrap();
+
+        fs::write(
+            root.join("packages/core/package.json"),
+            r#"{"name":"@mono/core"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/web/package.json"),
+            r#"{"name":"@mono/web"}"#,
+        )
+        .unwrap();
+
+        // Graph: core/src/base.ts <- core/src/z_direct.spec.ts (dist 1)
+        // core/src/base.ts <- web/src/mid.ts <- web/src/a_far.spec.ts (dist 2)
+        fs::write(
+            root.join("packages/core/src/base.ts"),
+            "export const base = 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/core/src/z_direct.spec.ts"),
+            "import { base } from './base';\nexport const t = base;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/web/src/mid.ts"),
+            "import { base } from '../../core/src/base';\nexport const mid = base + 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/web/src/a_far.spec.ts"),
+            "import { mid } from './mid';\nexport const t = mid;\n",
+        )
+        .unwrap();
+
+        let base_args = AffectedArgs {
+            base: None,
+            since: None,
+            staged: false,
+            files: vec![PathBuf::from("packages/core/src/base.ts")],
+            no_untracked: false,
+            format: "json".to_string(),
+            sources: false,
+            no_cache: true,
+            root: Some(root.clone()),
+            exec: None,
+            fail_fast: false,
+            batch_size: None,
+            threshold: None,
+            no_barrel_expand: false,
+            absolute: false,
+            ignore_type_imports: false,
+            symbol_level: false,
+            order: None,
+            shard: None,
+            timing_report: None,
+            packages: false,
+            run_workspace_runners: false,
+            verbose: false,
+            timings: false,
+        };
+
+        // Default without --exec is alphabetical: core/src/z_direct.spec.ts < web/src/a_far.spec.ts
+        // Let's also verify explicit distance ordering puts dist 1 before dist 2.
+        let prep_alpha = prepare_affected(&base_args).unwrap();
+        assert_eq!(
+            prep_alpha.display_tests,
+            vec![
+                PathBuf::from("packages/core/src/z_direct.spec.ts"),
+                PathBuf::from("packages/web/src/a_far.spec.ts"),
+            ]
+        );
+        assert_eq!(prep_alpha.packages, vec!["@mono/core", "@mono/web"]);
+
+        // Add a direct test that sorts alphabetically AFTER web/src/a_far.spec.ts (under packages/z_direct.spec.ts)
+        fs::write(
+            root.join("packages/web/src/z_direct.spec.ts"),
+            "import { base } from '../../core/src/base';\nexport const d = base;\n",
+        )
+        .unwrap();
+
+        let prep_alpha2 = prepare_affected(&base_args).unwrap();
+        assert_eq!(
+            prep_alpha2.display_tests,
+            vec![
+                PathBuf::from("packages/core/src/z_direct.spec.ts"),
+                PathBuf::from("packages/web/src/a_far.spec.ts"),
+                PathBuf::from("packages/web/src/z_direct.spec.ts"),
+            ]
+        );
+
+        let prep_dist = prepare_affected(&AffectedArgs {
+            order: Some("distance".to_string()),
+            ..base_args.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            prep_dist.display_tests,
+            vec![
+                PathBuf::from("packages/core/src/z_direct.spec.ts"),
+                PathBuf::from("packages/web/src/z_direct.spec.ts"),
+                PathBuf::from("packages/web/src/a_far.spec.ts"),
+            ]
+        );
+
+        // Default with --exec uses distance ordering
+        let prep_exec_default = prepare_affected(&AffectedArgs {
+            exec: Some("echo {}".to_string()),
+            ..base_args.clone()
+        })
+        .unwrap();
+        assert_eq!(prep_exec_default.display_tests, prep_dist.display_tests);
+
+        // Sharding 1/2 and 2/2 with Jest JSON timing report
+        let timing_path = root.join("timings.json");
+        fs::write(
+            &timing_path,
+            r#"{
+                "testResults": [
+                    {"name": "packages/core/src/z_direct.spec.ts", "duration": 5000},
+                    {"name": "packages/web/src/a_far.spec.ts", "duration": 2000},
+                    {"name": "packages/web/src/z_direct.spec.ts", "duration": 2500}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let shard1 = prepare_affected(&AffectedArgs {
+            shard: Some("1/2".to_string()),
+            timing_report: Some(timing_path.clone()),
+            ..base_args.clone()
+        })
+        .unwrap();
+        let shard2 = prepare_affected(&AffectedArgs {
+            shard: Some("2/2".to_string()),
+            timing_report: Some(timing_path),
+            ..base_args
+        })
+        .unwrap();
+        // LPT puts 5000ms alone in shard 1 and 2500ms + 2000ms in shard 2
+        assert_eq!(
+            shard1.display_tests,
+            vec![PathBuf::from("packages/core/src/z_direct.spec.ts")]
+        );
+        assert_eq!(
+            shard2.display_tests,
+            vec![
+                PathBuf::from("packages/web/src/a_far.spec.ts"),
+                PathBuf::from("packages/web/src/z_direct.spec.ts"),
+            ]
+        );
+
+        // Workspace runners execution
+        let runner_log = root.join("runners.log");
+        let mut runners = HashMap::new();
+        runners.insert(
+            "packages/core/**".to_string(),
+            format!("printf 'core:%s\\n' {{}} >> \"{}\"", runner_log.display()),
+        );
+        runners.insert(
+            "packages/web/**".to_string(),
+            format!("printf 'web:%s\\n' {{}} >> \"{}\"", runner_log.display()),
+        );
+        let code =
+            execute_workspace_runners(&prep_alpha2.raw_tests, &runners, false, None, false, &root)
+                .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+        let logged = fs::read_to_string(&runner_log).unwrap();
+        assert!(logged.contains("core:packages/core/src/z_direct.spec.ts"));
+        assert!(logged.contains("web:packages/web/src/a_far.spec.ts"));
+        assert!(logged.contains("web:packages/web/src/z_direct.spec.ts"));
+
+        // Failing workspace runner returns non-zero
+        let mut failing_runners = HashMap::new();
+        failing_runners.insert("packages/core/**".to_string(), "exit 7 # {}".to_string());
+        let fail_code = execute_workspace_runners(
+            &prep_alpha2.raw_tests,
+            &failing_runners,
+            false,
+            None,
+            false,
+            &root,
+        )
+        .unwrap();
+        assert_eq!(fail_code, ExitCode::from(7));
+    }
+
+    #[test]
+    fn test_stats_graph_impact_and_why_mermaid_execution() {
+        let repo = init_git_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(root.join("src/core.ts"), "export const c = 1;\n").unwrap();
+        fs::write(
+            root.join("src/svc.ts"),
+            "import { c } from './core';\nexport const s = c + 1;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/svc.spec.ts"),
+            "import { s } from './svc';\nexport const t = s;\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/orphan.ts"), "export const o = 1;\n").unwrap();
+
+        git_cmd(&root, &["add", "."]);
+        git_cmd(&root, &["commit", "-m", "init"]);
+
+        // Stats
+        let stats = evaluate_stats(&StatsArgs {
+            top: 5,
+            format: "text".to_string(),
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+        })
+        .unwrap();
+        assert_eq!(stats.total_files, 4);
+        assert_eq!(stats.total_tests, 1);
+        assert_eq!(stats.orphan_sources, vec![PathBuf::from("src/orphan.ts")]);
+
+        // Graph export in dot, mermaid, json with max_nodes
+        let dot = evaluate_graph_export(&GraphArgs {
+            format: "dot".to_string(),
+            max_nodes: None,
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+        })
+        .unwrap();
+        assert!(dot.starts_with("digraph scopetest {"));
+
+        let mermaid = evaluate_graph_export(&GraphArgs {
+            format: "mermaid".to_string(),
+            max_nodes: Some(2),
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+        })
+        .unwrap();
+        assert!(mermaid.starts_with("flowchart LR\n"));
+        assert_eq!(mermaid.lines().filter(|l| l.contains("[\"")).count(), 2);
+
+        let graph_json = evaluate_graph_export(&GraphArgs {
+            format: "json".to_string(),
+            max_nodes: None,
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+        })
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&graph_json).unwrap();
+        assert_eq!(parsed["nodes"].as_array().unwrap().len(), 4);
+
+        // Impact markdown report
+        let report = evaluate_impact(&ImpactArgs {
+            base: None,
+            since: None,
+            staged: false,
+            files: vec![PathBuf::from("src/core.ts")],
+            no_untracked: false,
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+            ignore_type_imports: false,
+            symbol_level: false,
+        })
+        .unwrap();
+        assert!(report.contains("## Scopetest Affected Summary"));
+        assert!(report.contains("### Impact Breakdown"));
+        assert!(report.contains("src/svc.spec.ts"));
+
+        // Why format mermaid
+        fs::write(root.join("src/core.ts"), "export const c = 2;\n").unwrap();
+        assert_eq!("mermaid".parse::<WhyFormat>(), Ok(WhyFormat::Mermaid));
+        let why_code = run_why(&WhyArgs {
+            test: PathBuf::from("src/svc.spec.ts"),
+            base: Some("main".to_string()),
+            since: None,
+            staged: false,
+            root: Some(root),
+            no_cache: true,
+            no_barrel_expand: false,
+            ignore_type_imports: false,
+            all: false,
+            format: "mermaid".to_string(),
+        })
+        .unwrap();
+        assert_eq!(why_code, ExitCode::SUCCESS);
     }
 }

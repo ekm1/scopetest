@@ -1,0 +1,1230 @@
+//! Dependency graph analytics, visualization exporters, and PR impact reporting.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Component, Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::affected::{AffectedResult, AffectedTestFinder, DependencyPath, FindOptions};
+use crate::git::ChangeSet;
+use crate::graph::{DependencyGraph, EdgeData, EdgeKind, FileId, FileNode, NodeKind, SymbolSet};
+use crate::output::OutputFormatter;
+use crate::symbol::ChangedSymbols;
+
+const MAX_ORPHANS_DISPLAY: usize = 25;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlastRadiusEntry {
+    pub path: PathBuf,
+    pub reachable_tests: usize,
+    pub reachable_files: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BarrelImpactEntry {
+    pub path: PathBuf,
+    pub importer_count: usize,
+    pub direct_dependent_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphStats {
+    pub total_files: usize,
+    pub total_tests: usize,
+    pub total_sources: usize,
+    pub total_assets: usize,
+    pub total_edges: usize,
+    pub top_blast_radius: Vec<BlastRadiusEntry>,
+    pub top_barrels: Vec<BarrelImpactEntry>,
+    pub circular_dependencies: Vec<Vec<PathBuf>>,
+    pub orphan_sources: Vec<PathBuf>,
+}
+
+/// Computes structural statistics, blast radius rankings, barrel impact, strongly connected
+/// dependency cycles (via Tarjan's SCC), and uncovered orphan source files.
+pub fn compute_graph_stats(graph: &DependencyGraph, top_n: usize) -> GraphStats {
+    let total_files = graph.file_count();
+    let total_edges = graph.edge_count();
+
+    let mut total_tests = 0usize;
+    let mut total_sources = 0usize;
+    let mut total_assets = 0usize;
+    let mut top_blast_radius = Vec::new();
+    let mut orphan_sources = Vec::new();
+
+    for id in graph.get_all_files() {
+        let Some(node) = graph.get_file_node(id) else {
+            continue;
+        };
+
+        if is_test_node(node) {
+            total_tests += 1;
+            continue;
+        }
+
+        if node.kind == NodeKind::Asset {
+            total_assets += 1;
+            continue;
+        }
+
+        total_sources += 1;
+
+        if node.kind != NodeKind::Source || is_in_node_modules(&node.path) {
+            continue;
+        }
+
+        let dependents = graph.get_transitive_dependents(&[id]);
+        let mut reachable_tests = 0usize;
+        let mut reachable_files = 0usize;
+
+        for dep_id in dependents {
+            if dep_id == id {
+                continue;
+            }
+            reachable_files += 1;
+            if let Some(dep_node) = graph.get_file_node(dep_id)
+                && is_test_node(dep_node)
+            {
+                reachable_tests += 1;
+            }
+        }
+
+        if reachable_tests == 0 {
+            orphan_sources.push(node.path.clone());
+        }
+
+        top_blast_radius.push(BlastRadiusEntry {
+            path: node.path.clone(),
+            reachable_tests,
+            reachable_files,
+        });
+    }
+
+    top_blast_radius.sort_by(|a, b| {
+        b.reachable_tests
+            .cmp(&a.reachable_tests)
+            .then_with(|| b.reachable_files.cmp(&a.reachable_files))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    top_blast_radius.truncate(top_n);
+
+    orphan_sources.sort();
+
+    let mut top_barrels: Vec<BarrelImpactEntry> = graph
+        .barrel_importers()
+        .iter()
+        .map(|(barrel_path, importers)| {
+            let norm_path = DependencyGraph::normalize_rel_path(barrel_path);
+            let direct_dependent_count = graph
+                .get_file_id(&norm_path)
+                .or_else(|| graph.get_file_id(barrel_path))
+                .map_or(0, |id| graph.get_dependents(id).len());
+            BarrelImpactEntry {
+                path: norm_path,
+                importer_count: importers.len(),
+                direct_dependent_count,
+            }
+        })
+        .collect();
+
+    top_barrels.sort_by(|a, b| {
+        b.importer_count
+            .cmp(&a.importer_count)
+            .then_with(|| b.direct_dependent_count.cmp(&a.direct_dependent_count))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    top_barrels.truncate(top_n);
+
+    let mut circular_dependencies: Vec<Vec<PathBuf>> =
+        petgraph::algo::tarjan_scc(graph.inner_graph())
+            .into_iter()
+            .filter(|scc| scc.len() > 1)
+            .filter_map(|scc| {
+                let mut paths: Vec<PathBuf> = scc
+                    .into_iter()
+                    .filter_map(|id| graph.get_file_path(id).map(Path::to_path_buf))
+                    .collect();
+                paths.sort();
+                paths.dedup();
+                (paths.len() > 1).then_some(paths)
+            })
+            .collect();
+    circular_dependencies.sort();
+
+    GraphStats {
+        total_files,
+        total_tests,
+        total_sources,
+        total_assets,
+        total_edges,
+        top_blast_radius,
+        top_barrels,
+        circular_dependencies,
+        orphan_sources,
+    }
+}
+
+/// Formats [`GraphStats`] into a human-readable CLI report.
+pub fn format_stats_text(stats: &GraphStats) -> String {
+    let mut out = String::new();
+    out.push_str("Dependency Graph Statistics\n");
+    out.push_str("===========================\n");
+    let _ = writeln!(out, "Total files:           {}", stats.total_files);
+    let _ = writeln!(out, "  Test files:          {}", stats.total_tests);
+    let _ = writeln!(out, "  Source files:        {}", stats.total_sources);
+    let _ = writeln!(out, "  Asset files:         {}", stats.total_assets);
+    let _ = writeln!(out, "Total edges:           {}", stats.total_edges);
+    let _ = writeln!(
+        out,
+        "Circular dependencies: {}",
+        stats.circular_dependencies.len()
+    );
+    let _ = writeln!(out, "Orphan sources:        {}", stats.orphan_sources.len());
+
+    if !stats.top_blast_radius.is_empty() {
+        out.push_str("\nTop Blast Radius:\n");
+        for (idx, entry) in stats.top_blast_radius.iter().enumerate() {
+            let test_noun = if entry.reachable_tests == 1 {
+                "test"
+            } else {
+                "tests"
+            };
+            let file_noun = if entry.reachable_files == 1 {
+                "file"
+            } else {
+                "files"
+            };
+            let _ = writeln!(
+                out,
+                "  {}. {} ({} {}, {} {})",
+                idx + 1,
+                entry.path.to_string_lossy(),
+                entry.reachable_tests,
+                test_noun,
+                entry.reachable_files,
+                file_noun,
+            );
+        }
+    }
+
+    if !stats.top_barrels.is_empty() {
+        out.push_str("\nTop Barrels:\n");
+        for (idx, entry) in stats.top_barrels.iter().enumerate() {
+            let imp_noun = if entry.importer_count == 1 {
+                "importer"
+            } else {
+                "importers"
+            };
+            let dep_noun = if entry.direct_dependent_count == 1 {
+                "direct dependent"
+            } else {
+                "direct dependents"
+            };
+            let _ = writeln!(
+                out,
+                "  {}. {} ({} {}, {} {})",
+                idx + 1,
+                entry.path.to_string_lossy(),
+                entry.importer_count,
+                imp_noun,
+                entry.direct_dependent_count,
+                dep_noun,
+            );
+        }
+    }
+
+    if !stats.circular_dependencies.is_empty() {
+        out.push_str("\nCircular Dependencies:\n");
+        for (idx, cycle) in stats.circular_dependencies.iter().enumerate() {
+            let joined = cycle
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" <-> ");
+            let _ = writeln!(out, "  {}. {}", idx + 1, joined);
+        }
+    }
+
+    if !stats.orphan_sources.is_empty() {
+        let _ = writeln!(out, "\nOrphan Sources ({}):", stats.orphan_sources.len());
+        for path in stats.orphan_sources.iter().take(MAX_ORPHANS_DISPLAY) {
+            let _ = writeln!(out, "  - {}", path.to_string_lossy());
+        }
+        if stats.orphan_sources.len() > MAX_ORPHANS_DISPLAY {
+            let remaining = stats.orphan_sources.len() - MAX_ORPHANS_DISPLAY;
+            let _ = writeln!(out, "  ... and {remaining} more");
+        }
+    }
+
+    out
+}
+
+/// Exports the dependency graph (or a filtered/bounded subset) in Graphviz DOT format.
+pub fn export_dot(
+    graph: &DependencyGraph,
+    filter_paths: Option<&HashSet<PathBuf>>,
+    max_nodes: Option<usize>,
+) -> String {
+    let selected = select_subgraph(graph, filter_paths, max_nodes);
+
+    let mut out = String::new();
+    out.push_str("digraph scopetest {\n");
+    out.push_str("  rankdir=LR;\n");
+    out.push_str("  node [fontname=\"Helvetica\", fontsize=10];\n");
+    out.push_str("  edge [fontname=\"Helvetica\", fontsize=9];\n");
+
+    for (idx, (_, node)) in selected.nodes.iter().enumerate() {
+        let label = escape_dot_label(&node.path.to_string_lossy());
+        let attrs = if is_test_node(node) {
+            "shape=ellipse, style=filled, fillcolor=\"#e6f7ea\", color=\"#2e8b57\""
+        } else if node.kind == NodeKind::Asset {
+            "shape=note, style=filled, fillcolor=\"#fff4e5\", color=\"#d9822b\""
+        } else {
+            "shape=box, style=filled, fillcolor=\"#e8f1fb\", color=\"#4a90d9\""
+        };
+        let _ = writeln!(out, "  n{idx} [label=\"{label}\", {attrs}];");
+    }
+
+    for (from_idx, to_idx, edge) in &selected.edges {
+        let style = match &edge.kind {
+            EdgeKind::Direct => None,
+            EdgeKind::TypeOnly => Some("style=dashed, color=\"#7f8c8d\", label=\"type\""),
+            EdgeKind::Framework => Some("style=dotted, color=\"#8e44ad\", label=\"framework\""),
+            EdgeKind::RuntimeCoverage => {
+                Some("style=dotted, color=\"#16a085\", label=\"coverage\"")
+            }
+            EdgeKind::BarrelExpanded { .. } => {
+                Some("style=bold, color=\"#d35400\", label=\"barrel\"")
+            }
+            EdgeKind::Asset => Some("style=solid, color=\"#d9822b\", label=\"asset\""),
+        };
+        if let Some(attrs) = style {
+            let _ = writeln!(out, "  n{from_idx} -> n{to_idx} [{attrs}];");
+        } else {
+            let _ = writeln!(out, "  n{from_idx} -> n{to_idx};");
+        }
+    }
+
+    out.push_str("}\n");
+    out
+}
+
+/// Exports the dependency graph (or a filtered/bounded subset) in Mermaid `flowchart LR` format.
+pub fn export_mermaid(
+    graph: &DependencyGraph,
+    filter_paths: Option<&HashSet<PathBuf>>,
+    max_nodes: Option<usize>,
+) -> String {
+    let selected = select_subgraph(graph, filter_paths, max_nodes);
+
+    let mut out = String::from("flowchart LR\n");
+
+    for (idx, (_, node)) in selected.nodes.iter().enumerate() {
+        let label = escape_mermaid_label(&node.path.to_string_lossy());
+        let _ = writeln!(out, "  n{idx}[\"{label}\"]");
+    }
+
+    for (from_idx, to_idx, edge) in &selected.edges {
+        let arrow = match &edge.kind {
+            EdgeKind::TypeOnly | EdgeKind::Framework | EdgeKind::RuntimeCoverage => "-.->",
+            EdgeKind::Direct | EdgeKind::BarrelExpanded { .. } | EdgeKind::Asset => "-->",
+        };
+        let _ = writeln!(out, "  n{from_idx} {arrow} n{to_idx}");
+    }
+
+    out
+}
+
+#[derive(Debug, Serialize)]
+struct ExportGraphJson {
+    nodes: Vec<ExportGraphNode>,
+    edges: Vec<ExportGraphEdge>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportGraphNode {
+    path: String,
+    kind: &'static str,
+    is_test: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportGraphEdge {
+    from: String,
+    to: String,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    via: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbols: Option<Vec<String>>,
+}
+
+/// Exports the dependency graph (or a filtered/bounded subset) as JSON `{"nodes": [...], "edges": [...]}`.
+pub fn export_graph_json(
+    graph: &DependencyGraph,
+    filter_paths: Option<&HashSet<PathBuf>>,
+    max_nodes: Option<usize>,
+) -> String {
+    let selected = select_subgraph(graph, filter_paths, max_nodes);
+
+    let nodes: Vec<ExportGraphNode> = selected
+        .nodes
+        .iter()
+        .map(|(_, node)| {
+            let is_test = is_test_node(node);
+            let kind = if is_test {
+                "test"
+            } else if node.kind == NodeKind::Asset {
+                "asset"
+            } else {
+                "source"
+            };
+            ExportGraphNode {
+                path: node.path.to_string_lossy().into_owned(),
+                kind,
+                is_test,
+            }
+        })
+        .collect();
+
+    let edges: Vec<ExportGraphEdge> = selected
+        .edges
+        .iter()
+        .map(|&(from_idx, to_idx, edge)| {
+            let (kind, via) = match &edge.kind {
+                EdgeKind::Direct => ("direct", None),
+                EdgeKind::BarrelExpanded { via } => {
+                    ("barrel_expanded", Some(via.to_string_lossy().into_owned()))
+                }
+                EdgeKind::TypeOnly => ("type_only", None),
+                EdgeKind::Asset => ("asset", None),
+                EdgeKind::Framework => ("framework", None),
+                EdgeKind::RuntimeCoverage => ("runtime_coverage", None),
+            };
+            let symbols = match &edge.symbols {
+                SymbolSet::All => None,
+                SymbolSet::Named(names) => Some(names.clone()),
+            };
+            ExportGraphEdge {
+                from: selected.nodes[from_idx]
+                    .1
+                    .path
+                    .to_string_lossy()
+                    .into_owned(),
+                to: selected.nodes[to_idx].1.path.to_string_lossy().into_owned(),
+                kind,
+                via,
+                symbols,
+            }
+        })
+        .collect();
+
+    let payload = ExportGraphJson { nodes, edges };
+    serde_json::to_string_pretty(&payload)
+        .unwrap_or_else(|_| "{\"nodes\":[],\"edges\":[]}".to_string())
+}
+
+/// Renders a Mermaid `flowchart LR` diagram showing all deduplicated edges along `why` dependency chains.
+pub fn export_why_mermaid(paths: &[DependencyPath]) -> String {
+    let mut out = String::from("flowchart LR\n");
+    if paths.is_empty() {
+        return out;
+    }
+
+    let mut path_to_idx: HashMap<PathBuf, usize> = HashMap::new();
+    let mut ordered_nodes: Vec<PathBuf> = Vec::new();
+    let mut seen_edges: HashSet<(usize, usize)> = HashSet::new();
+    let mut ordered_edges: Vec<(usize, usize)> = Vec::new();
+
+    for dep_path in paths {
+        let mut chain_indices = Vec::with_capacity(dep_path.chain.len());
+        for node_path in &dep_path.chain {
+            let idx = if let Some(&existing) = path_to_idx.get(node_path) {
+                existing
+            } else {
+                let next_idx = ordered_nodes.len();
+                ordered_nodes.push(node_path.clone());
+                path_to_idx.insert(node_path.clone(), next_idx);
+                next_idx
+            };
+            chain_indices.push(idx);
+        }
+
+        for pair in chain_indices.windows(2) {
+            let edge = (pair[0], pair[1]);
+            if seen_edges.insert(edge) {
+                ordered_edges.push(edge);
+            }
+        }
+    }
+
+    for (idx, path) in ordered_nodes.iter().enumerate() {
+        let label = escape_mermaid_label(&path.to_string_lossy());
+        let _ = writeln!(out, "  n{idx}[\"{label}\"]");
+    }
+
+    for (from_idx, to_idx) in ordered_edges {
+        let _ = writeln!(out, "  n{from_idx} --> n{to_idx}");
+    }
+
+    out
+}
+
+/// Computes the per-file affected test blast radius for each changed path, returning
+/// `(changed_file, affected_test_count)` sorted descending by count then ascending by path.
+pub fn compute_change_drivers(
+    graph: &DependencyGraph,
+    changed_paths: &[PathBuf],
+    ignore_type_only: bool,
+    changed_symbols: &HashMap<PathBuf, ChangedSymbols>,
+) -> Vec<(PathBuf, usize)> {
+    let finder = AffectedTestFinder::new(graph);
+
+    let mut normalized_symbols: HashMap<PathBuf, ChangedSymbols> = HashMap::new();
+    for (path, syms) in changed_symbols {
+        let norm = DependencyGraph::normalize_rel_path(path);
+        normalized_symbols
+            .entry(norm)
+            .and_modify(|existing| merge_changed_symbols(existing, syms))
+            .or_insert_with(|| syms.clone());
+    }
+
+    let mut seen = HashSet::new();
+    let mut drivers = Vec::new();
+
+    for raw_path in changed_paths {
+        let norm_path = DependencyGraph::normalize_rel_path(raw_path);
+        if !seen.insert(norm_path.clone()) {
+            continue;
+        }
+
+        let changes = ChangeSet {
+            modified: vec![norm_path.clone()],
+            ..Default::default()
+        };
+
+        let mut single_symbols = HashMap::new();
+        if let Some(syms) = normalized_symbols.get(&norm_path) {
+            single_symbols.insert(norm_path.clone(), syms.clone());
+        }
+
+        let options = FindOptions {
+            ignore_type_only,
+            changed_symbols: single_symbols,
+            ..Default::default()
+        };
+
+        let affected = finder.find_affected_with_options(&changes, &options);
+        if !affected.tests.is_empty() {
+            drivers.push((norm_path, affected.tests.len()));
+        }
+    }
+
+    drivers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    drivers
+}
+
+/// Formats a PR-ready Markdown impact report enriching [`OutputFormatter::format_markdown`]
+/// with skipped-test savings and a distance-based impact breakdown.
+pub fn format_impact_markdown(
+    result: &AffectedResult,
+    total_tests: usize,
+    total_sources: usize,
+    top_drivers: &[(PathBuf, usize)],
+) -> String {
+    let base = OutputFormatter::format_markdown(
+        &result.tests,
+        &result.sources,
+        total_tests,
+        total_sources,
+        result.trigger_reason.as_deref(),
+        top_drivers,
+    );
+
+    let skipped_tests = total_tests.saturating_sub(result.tests.len());
+    let skipped_pct = percentage(skipped_tests, total_tests);
+
+    let mut direct_modified_tests = 0usize;
+    let mut direct_dependent_tests = 0usize;
+    let mut transitive_tests = 0usize;
+
+    for test_path in &result.tests {
+        match result.distances.get(test_path).copied() {
+            Some(0) => direct_modified_tests += 1,
+            Some(1) | None => direct_dependent_tests += 1,
+            Some(_) => transitive_tests += 1,
+        }
+    }
+
+    let mut breakdown = String::new();
+    breakdown.push_str("\n### Impact Breakdown\n\n");
+    let _ = writeln!(
+        breakdown,
+        "- **Skipped tests:** {} / {} ({:.1}% skipped)",
+        skipped_tests, total_tests, skipped_pct
+    );
+    let _ = writeln!(
+        breakdown,
+        "- **Directly modified tests:** {direct_modified_tests}"
+    );
+    let _ = writeln!(
+        breakdown,
+        "- **Direct dependent tests (hop 1):** {direct_dependent_tests}"
+    );
+    let _ = writeln!(
+        breakdown,
+        "- **Transitive dependent tests (hop 2+):** {transitive_tests}"
+    );
+
+    if let Some(sources_row_pos) = base.find("| Sources |")
+        && let Some(line_end_offset) = base[sources_row_pos..].find('\n')
+    {
+        let insert_at = sources_row_pos + line_end_offset + 1;
+        let mut out = String::with_capacity(base.len() + breakdown.len());
+        out.push_str(&base[..insert_at]);
+        out.push_str(&breakdown);
+        out.push_str(&base[insert_at..]);
+        return out;
+    }
+
+    let mut out = base;
+    out.push_str(&breakdown);
+    out
+}
+
+struct SelectedSubgraph<'a> {
+    nodes: Vec<(FileId, &'a FileNode)>,
+    edges: Vec<(usize, usize, &'a EdgeData)>,
+}
+
+fn select_subgraph<'a>(
+    graph: &'a DependencyGraph,
+    filter_paths: Option<&HashSet<PathBuf>>,
+    max_nodes: Option<usize>,
+) -> SelectedSubgraph<'a> {
+    let allowed_ids: Option<HashSet<FileId>> = filter_paths.map(|paths| {
+        let mut ids = HashSet::new();
+        for p in paths {
+            let norm = DependencyGraph::normalize_rel_path(p);
+            if let Some(id) = graph.get_file_id(&norm).or_else(|| graph.get_file_id(p)) {
+                ids.insert(id);
+            }
+        }
+        ids
+    });
+
+    let mut nodes: Vec<(FileId, &'a FileNode)> = graph
+        .get_all_files()
+        .into_iter()
+        .filter(|id| allowed_ids.as_ref().is_none_or(|set| set.contains(id)))
+        .filter_map(|id| graph.get_file_node(id).map(|node| (id, node)))
+        .collect();
+
+    nodes.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+
+    if let Some(limit) = max_nodes {
+        nodes.truncate(limit);
+    }
+
+    let id_to_idx: HashMap<FileId, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, (id, _))| (*id, idx))
+        .collect();
+
+    let mut edges: Vec<(usize, usize, &'a EdgeData)> = Vec::new();
+    for (from_idx, (from_id, _)) in nodes.iter().enumerate() {
+        for (to_id, edge_data) in graph.get_dependencies_with_edges(*from_id) {
+            if let Some(&to_idx) = id_to_idx.get(&to_id) {
+                edges.push((from_idx, to_idx, edge_data));
+            }
+        }
+    }
+
+    edges.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    SelectedSubgraph { nodes, edges }
+}
+
+fn is_test_node(node: &FileNode) -> bool {
+    node.is_test || node.kind == NodeKind::Test
+}
+
+fn is_in_node_modules(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::Normal(part) if part == "node_modules"))
+}
+
+fn escape_dot_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn escape_mermaid_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("&quot;"),
+            '\n' | '\r' => out.push(' '),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn percentage(part: usize, total: usize) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        (part as f64 / total as f64) * 100.0
+    }
+}
+
+fn merge_changed_symbols(existing: &mut ChangedSymbols, incoming: &ChangedSymbols) {
+    match (existing, incoming) {
+        (ChangedSymbols::All, _) | (_, ChangedSymbols::None) => {}
+        (slot, ChangedSymbols::All) => *slot = ChangedSymbols::All,
+        (slot @ ChangedSymbols::None, ChangedSymbols::Named(names)) => {
+            *slot = ChangedSymbols::Named(names.clone());
+        }
+        (ChangedSymbols::Named(existing_names), ChangedSymbols::Named(incoming_names)) => {
+            existing_names.extend(incoming_names.iter().cloned());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_sample_analytics_graph() -> DependencyGraph {
+        let mut graph = DependencyGraph::new();
+
+        // Core utility with largest blast radius
+        let core = graph.add_file(PathBuf::from("src/core.ts"), false);
+        let svc_a = graph.add_file(PathBuf::from("src/svc_a.ts"), false);
+        let svc_b = graph.add_file(PathBuf::from("src/svc_b.ts"), false);
+        let barrel = graph.add_file(PathBuf::from("src/index.ts"), false);
+        let orphan_a = graph.add_file(PathBuf::from("src/orphan_a.ts"), false);
+        let orphan_b = graph.add_file(PathBuf::from("src/orphan_b.ts"), false);
+
+        // Node inside node_modules (excluded from blast radius & orphans)
+        graph.add_file_node(FileNode::with_metadata(
+            PathBuf::from("node_modules/pkg/index.ts"),
+            false,
+            NodeKind::Source,
+            1,
+            0,
+            10,
+            [0; 32],
+        ));
+
+        // Asset node
+        let logo = graph.add_file_node(FileNode::with_metadata(
+            PathBuf::from("src/logo.svg"),
+            false,
+            NodeKind::Asset,
+            1,
+            0,
+            42,
+            [0; 32],
+        ));
+
+        // Test nodes
+        let t1 = graph.add_file(PathBuf::from("src/svc_a.spec.ts"), true);
+        let t2 = graph.add_file(PathBuf::from("src/svc_b.spec.ts"), true);
+        let t3 = graph.add_file(PathBuf::from("src/core.spec.ts"), true);
+
+        // Cycle nodes: cyc_a -> cyc_b -> cyc_c -> cyc_a (no tests reach them -> also orphans)
+        let cyc_a = graph.add_file(PathBuf::from("src/cyc_a.ts"), false);
+        let cyc_b = graph.add_file(PathBuf::from("src/cyc_b.ts"), false);
+        let cyc_c = graph.add_file(PathBuf::from("src/cyc_c.ts"), false);
+
+        // Dependencies (from imports to)
+        graph.add_dependency(svc_a, core);
+        graph.add_dependency(svc_b, core);
+        graph.add_dependency(svc_b, logo);
+        graph.add_dependency(t1, svc_a);
+        graph.add_dependency(t2, svc_b);
+        graph.add_dependency(t3, core);
+
+        // Barrel importers
+        graph.add_dependency(t1, barrel);
+        graph.add_barrel_importer(
+            PathBuf::from("src/index.ts"),
+            PathBuf::from("src/svc_a.spec.ts"),
+        );
+        graph.add_barrel_importer(
+            PathBuf::from("src/index.ts"),
+            PathBuf::from("src/svc_b.spec.ts"),
+        );
+        graph.add_barrel_importer(PathBuf::from("src/index.ts"), PathBuf::from("src/app.ts"));
+
+        // Second smaller barrel
+        let small_barrel = graph.add_file(PathBuf::from("src/utils/index.ts"), false);
+        graph.add_dependency(svc_a, small_barrel);
+        graph.add_dependency(svc_b, small_barrel);
+        graph.add_barrel_importer(
+            PathBuf::from("src/utils/index.ts"),
+            PathBuf::from("src/svc_a.ts"),
+        );
+
+        // Orphan chain: orphan_b -> orphan_a (still 0 reachable tests)
+        graph.add_dependency(orphan_b, orphan_a);
+
+        // Cycle edges
+        graph.add_dependency(cyc_a, cyc_b);
+        graph.add_dependency(cyc_b, cyc_c);
+        graph.add_dependency(cyc_c, cyc_a);
+
+        graph
+    }
+
+    #[test]
+    fn test_compute_graph_stats_blast_radius_barrels_cycles_and_orphans() {
+        let graph = build_sample_analytics_graph();
+        let stats = compute_graph_stats(&graph, 3);
+
+        assert_eq!(stats.total_files, graph.file_count());
+        assert_eq!(stats.total_tests, 3);
+        assert_eq!(stats.total_assets, 1);
+        assert_eq!(
+            stats.total_tests + stats.total_sources + stats.total_assets,
+            stats.total_files
+        );
+        assert_eq!(stats.total_edges, graph.edge_count());
+
+        // Top blast radius: src/core.ts reaches 3 tests (t1, t2, t3) and 5 files (svc_a, svc_b, t1, t2, t3)
+        assert_eq!(stats.top_blast_radius.len(), 3);
+        assert_eq!(
+            stats.top_blast_radius[0],
+            BlastRadiusEntry {
+                path: PathBuf::from("src/core.ts"),
+                reachable_tests: 3,
+                reachable_files: 5,
+            }
+        );
+        // src/utils/index.ts reaches 2 tests (t1, t2) and 4 files (svc_a, svc_b, t1, t2)
+        assert_eq!(
+            stats.top_blast_radius[1],
+            BlastRadiusEntry {
+                path: PathBuf::from("src/utils/index.ts"),
+                reachable_tests: 2,
+                reachable_files: 4,
+            }
+        );
+        // Ensure node_modules is never included in blast radius or orphans
+        assert!(
+            !stats
+                .orphan_sources
+                .contains(&PathBuf::from("node_modules/pkg/index.ts"))
+        );
+
+        // Top barrels ranked by (importer_count, direct_dependent_count) desc
+        assert_eq!(
+            stats.top_barrels,
+            vec![
+                BarrelImpactEntry {
+                    path: PathBuf::from("src/index.ts"),
+                    importer_count: 3,
+                    direct_dependent_count: 1,
+                },
+                BarrelImpactEntry {
+                    path: PathBuf::from("src/utils/index.ts"),
+                    importer_count: 1,
+                    direct_dependent_count: 2,
+                },
+            ]
+        );
+
+        // Circular dependencies (Tarjan SCC with len > 1), sorted deterministically
+        assert_eq!(
+            stats.circular_dependencies,
+            vec![vec![
+                PathBuf::from("src/cyc_a.ts"),
+                PathBuf::from("src/cyc_b.ts"),
+                PathBuf::from("src/cyc_c.ts"),
+            ]]
+        );
+
+        // Orphan sources sorted and excluding tests, assets, and node_modules
+        assert_eq!(
+            stats.orphan_sources,
+            vec![
+                PathBuf::from("src/cyc_a.ts"),
+                PathBuf::from("src/cyc_b.ts"),
+                PathBuf::from("src/cyc_c.ts"),
+                PathBuf::from("src/orphan_a.ts"),
+                PathBuf::from("src/orphan_b.ts"),
+            ]
+        );
+
+        // Text formatter includes key sections and values
+        let text = format_stats_text(&stats);
+        assert!(text.contains("Dependency Graph Statistics"));
+        assert!(text.contains("Top Blast Radius:"));
+        assert!(text.contains("src/core.ts (3 tests, 5 files)"));
+        assert!(text.contains("Top Barrels:"));
+        assert!(text.contains("src/index.ts (3 importers, 1 direct dependent)"));
+        assert!(text.contains("Circular Dependencies:"));
+        assert!(text.contains("src/cyc_a.ts <-> src/cyc_b.ts <-> src/cyc_c.ts"));
+        assert!(text.contains("Orphan Sources (5):"));
+    }
+
+    #[test]
+    fn test_compute_graph_stats_multiple_cycles_sorted_deterministically() {
+        let mut graph = DependencyGraph::new();
+        let x = graph.add_file(PathBuf::from("src/z_cycle_1.ts"), false);
+        let y = graph.add_file(PathBuf::from("src/z_cycle_2.ts"), false);
+        let a = graph.add_file(PathBuf::from("src/a_cycle_1.ts"), false);
+        let b = graph.add_file(PathBuf::from("src/a_cycle_2.ts"), false);
+
+        graph.add_dependency(x, y);
+        graph.add_dependency(y, x);
+        graph.add_dependency(a, b);
+        graph.add_dependency(b, a);
+
+        let stats = compute_graph_stats(&graph, 5);
+        assert_eq!(
+            stats.circular_dependencies,
+            vec![
+                vec![
+                    PathBuf::from("src/a_cycle_1.ts"),
+                    PathBuf::from("src/a_cycle_2.ts"),
+                ],
+                vec![
+                    PathBuf::from("src/z_cycle_1.ts"),
+                    PathBuf::from("src/z_cycle_2.ts"),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn test_export_dot_shapes_edge_styles_escaping_and_filtering() {
+        let mut graph = DependencyGraph::new();
+        let src = graph.add_file(PathBuf::from("src/core.ts"), false);
+        let types = graph.add_file(PathBuf::from("src/types.ts"), false);
+        let barrel_target = graph.add_file(PathBuf::from("src/feature.ts"), false);
+        let asset = graph.add_file_node(FileNode::with_metadata(
+            PathBuf::from("src/hero\"img.png"),
+            false,
+            NodeKind::Asset,
+            0,
+            0,
+            0,
+            [0; 32],
+        ));
+        let test = graph.add_file(PathBuf::from("src/core.spec.ts"), true);
+
+        graph.add_dependency(test, src);
+        graph.add_dependency_with_data(
+            src,
+            types,
+            EdgeData {
+                kind: EdgeKind::TypeOnly,
+                symbols: SymbolSet::Named(vec!["Props".into()]),
+            },
+        );
+        graph.add_dependency_with_data(
+            test,
+            barrel_target,
+            EdgeData {
+                kind: EdgeKind::BarrelExpanded {
+                    via: PathBuf::from("src/index.ts"),
+                },
+                symbols: SymbolSet::All,
+            },
+        );
+        graph.add_dependency_with_data(
+            src,
+            asset,
+            EdgeData {
+                kind: EdgeKind::Framework,
+                symbols: SymbolSet::All,
+            },
+        );
+
+        let dot = export_dot(&graph, None, None);
+        assert!(dot.starts_with("digraph scopetest {\n"));
+        assert!(dot.ends_with("}\n"));
+        assert!(dot.contains("shape=ellipse"));
+        assert!(dot.contains("shape=box"));
+        assert!(dot.contains("shape=note"));
+        assert!(dot.contains("src/hero\\\"img.png"));
+        assert!(dot.contains("style=dashed"));
+        assert!(dot.contains("style=dotted"));
+        assert!(dot.contains("style=bold"));
+
+        // Filtered subgraph
+        let filter: HashSet<PathBuf> = [
+            PathBuf::from("src/core.ts"),
+            PathBuf::from("src/core.spec.ts"),
+        ]
+        .into_iter()
+        .collect();
+        let filtered_dot = export_dot(&graph, Some(&filter), None);
+        assert!(filtered_dot.contains("src/core.ts"));
+        assert!(filtered_dot.contains("src/core.spec.ts"));
+        assert!(!filtered_dot.contains("src/types.ts"));
+        assert!(!filtered_dot.contains("src/feature.ts"));
+
+        // Bounded max_nodes
+        let bounded_dot = export_dot(&graph, None, Some(2));
+        let node_lines = bounded_dot
+            .lines()
+            .filter(|line| line.trim_start().starts_with('n') && line.contains("[label="))
+            .count();
+        assert_eq!(node_lines, 2);
+    }
+
+    #[test]
+    fn test_export_mermaid_and_filtering() {
+        let mut graph = DependencyGraph::new();
+        let a = graph.add_file(PathBuf::from("src/a.ts"), false);
+        let b = graph.add_file(PathBuf::from("src/b.ts"), false);
+        let t = graph.add_file(PathBuf::from("src/a.spec.ts"), true);
+
+        graph.add_dependency(t, a);
+        graph.add_dependency_with_data(
+            a,
+            b,
+            EdgeData {
+                kind: EdgeKind::TypeOnly,
+                symbols: SymbolSet::All,
+            },
+        );
+
+        let mermaid = export_mermaid(&graph, None, None);
+        assert!(mermaid.starts_with("flowchart LR\n"));
+        // Sorted paths: n0=src/a.spec.ts, n1=src/a.ts, n2=src/b.ts
+        assert!(mermaid.contains("  n0[\"src/a.spec.ts\"]\n"));
+        assert!(mermaid.contains("  n1[\"src/a.ts\"]\n"));
+        assert!(mermaid.contains("  n2[\"src/b.ts\"]\n"));
+        assert!(mermaid.contains("  n0 --> n1\n"));
+        assert!(mermaid.contains("  n1 -.-> n2\n"));
+
+        let limited = export_mermaid(&graph, None, Some(2));
+        assert!(limited.contains("n0[\"src/a.spec.ts\"]"));
+        assert!(limited.contains("n1[\"src/a.ts\"]"));
+        assert!(!limited.contains("src/b.ts"));
+        assert!(limited.contains("n0 --> n1"));
+        assert!(!limited.contains("-.->"));
+    }
+
+    #[test]
+    fn test_export_graph_json_structure_and_filtering() {
+        let mut graph = DependencyGraph::new();
+        let a = graph.add_file(PathBuf::from("src/a.ts"), false);
+        let b = graph.add_file(PathBuf::from("src/b.ts"), false);
+        let t = graph.add_file(PathBuf::from("src/a.spec.ts"), true);
+
+        graph.add_dependency_with_data(
+            t,
+            a,
+            EdgeData {
+                kind: EdgeKind::BarrelExpanded {
+                    via: PathBuf::from("src/index.ts"),
+                },
+                symbols: SymbolSet::Named(vec!["alpha".into()]),
+            },
+        );
+        graph.add_dependency(a, b);
+
+        let json_str = export_graph_json(&graph, None, None);
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+
+        let nodes = val["nodes"].as_array().unwrap();
+        let edges = val["edges"].as_array().unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(edges.len(), 2);
+
+        assert_eq!(nodes[0]["path"], "src/a.spec.ts");
+        assert_eq!(nodes[0]["kind"], "test");
+        assert_eq!(nodes[0]["is_test"], true);
+
+        assert_eq!(edges[0]["from"], "src/a.spec.ts");
+        assert_eq!(edges[0]["to"], "src/a.ts");
+        assert_eq!(edges[0]["kind"], "barrel_expanded");
+        assert_eq!(edges[0]["via"], "src/index.ts");
+        assert_eq!(edges[0]["symbols"], serde_json::json!(["alpha"]));
+
+        let filter: HashSet<PathBuf> = [PathBuf::from("./src/a.ts"), PathBuf::from("src/b.ts")]
+            .into_iter()
+            .collect();
+        let filtered_json = export_graph_json(&graph, Some(&filter), None);
+        let filtered_val: serde_json::Value = serde_json::from_str(&filtered_json).unwrap();
+        assert_eq!(filtered_val["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(filtered_val["edges"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_export_why_mermaid_deduplicates_edges_and_quotes_labels() {
+        let paths = vec![
+            DependencyPath {
+                chain: vec![
+                    PathBuf::from("src/app.spec.ts"),
+                    PathBuf::from("src/page.tsx"),
+                    PathBuf::from("src/shared.ts"),
+                ],
+            },
+            DependencyPath {
+                chain: vec![
+                    PathBuf::from("src/app.spec.ts"),
+                    PathBuf::from("src/page.tsx"),
+                    PathBuf::from("src/utils.ts"),
+                    PathBuf::from("src/shared.ts"),
+                ],
+            },
+        ];
+
+        let mermaid = export_why_mermaid(&paths);
+        assert!(mermaid.starts_with("flowchart LR\n"));
+        assert!(mermaid.contains("  n0[\"src/app.spec.ts\"]\n"));
+        assert!(mermaid.contains("  n1[\"src/page.tsx\"]\n"));
+        assert!(mermaid.contains("  n2[\"src/shared.ts\"]\n"));
+        assert!(mermaid.contains("  n3[\"src/utils.ts\"]\n"));
+
+        // Shared edge n0 --> n1 must appear exactly once
+        assert_eq!(mermaid.matches("n0 --> n1").count(), 1);
+        assert_eq!(mermaid.matches("n1 --> n2").count(), 1);
+        assert_eq!(mermaid.matches("n1 --> n3").count(), 1);
+        assert_eq!(mermaid.matches("n3 --> n2").count(), 1);
+
+        // Empty input still produces valid header
+        assert_eq!(export_why_mermaid(&[]), "flowchart LR\n");
+    }
+
+    #[test]
+    fn test_compute_change_drivers_respects_type_only_and_symbol_diff() {
+        let mut graph = DependencyGraph::new();
+        let core = graph.add_file(PathBuf::from("src/core.ts"), false);
+        let helper = graph.add_file(PathBuf::from("src/helper.ts"), false);
+        let types = graph.add_file(PathBuf::from("src/types.ts"), false);
+        let t1 = graph.add_file(PathBuf::from("src/t1.spec.ts"), true);
+        let t2 = graph.add_file(PathBuf::from("src/t2.spec.ts"), true);
+        let t3 = graph.add_file(PathBuf::from("src/t3.spec.ts"), true);
+
+        graph.add_dependency_with_data(
+            t1,
+            core,
+            EdgeData {
+                kind: EdgeKind::Direct,
+                symbols: SymbolSet::Named(vec!["alpha".into()]),
+            },
+        );
+        graph.add_dependency_with_data(
+            t2,
+            core,
+            EdgeData {
+                kind: EdgeKind::Direct,
+                symbols: SymbolSet::Named(vec!["beta".into()]),
+            },
+        );
+        graph.add_dependency(t3, helper);
+        graph.add_dependency_with_data(
+            t3,
+            types,
+            EdgeData {
+                kind: EdgeKind::TypeOnly,
+                symbols: SymbolSet::All,
+            },
+        );
+
+        let changed = vec![
+            PathBuf::from("src/helper.ts"),
+            PathBuf::from("src/core.ts"),
+            PathBuf::from("src/types.ts"),
+            PathBuf::from("./src/core.ts"), // duplicate normalized path
+        ];
+
+        // Without ignoring type-only and without symbol filtering:
+        // core -> 2 tests, helper -> 1 test, types -> 1 test
+        let all_drivers = compute_change_drivers(&graph, &changed, false, &HashMap::new());
+        assert_eq!(
+            all_drivers,
+            vec![
+                (PathBuf::from("src/core.ts"), 2),
+                (PathBuf::from("src/helper.ts"), 1),
+                (PathBuf::from("src/types.ts"), 1),
+            ]
+        );
+
+        // Ignoring type-only drops src/types.ts; symbol filtering narrows src/core.ts to 1 test (t1)
+        let mut symbols = HashMap::new();
+        symbols.insert(
+            PathBuf::from("src/core.ts"),
+            ChangedSymbols::Named(["alpha".to_string()].into_iter().collect()),
+        );
+        let filtered_drivers = compute_change_drivers(&graph, &changed, true, &symbols);
+        assert_eq!(
+            filtered_drivers,
+            vec![
+                (PathBuf::from("src/core.ts"), 1),
+                (PathBuf::from("src/helper.ts"), 1),
+            ]
+        );
+
+        // Comment-only change (`ChangedSymbols::None`) drops driver completely
+        let mut none_symbols = HashMap::new();
+        none_symbols.insert(PathBuf::from("src/core.ts"), ChangedSymbols::None);
+        let reduced = compute_change_drivers(
+            &graph,
+            &[PathBuf::from("src/core.ts")],
+            false,
+            &none_symbols,
+        );
+        assert!(reduced.is_empty());
+    }
+
+    #[test]
+    fn test_format_impact_markdown_includes_summary_skipped_breakdown_and_drivers() {
+        let mut distances = HashMap::new();
+        distances.insert(PathBuf::from("src/mod.spec.ts"), 0);
+        distances.insert(PathBuf::from("src/direct.spec.ts"), 1);
+        distances.insert(PathBuf::from("src/trans.spec.ts"), 3);
+
+        let result = AffectedResult {
+            tests: vec![
+                PathBuf::from("src/direct.spec.ts"),
+                PathBuf::from("src/mod.spec.ts"),
+                PathBuf::from("src/trans.spec.ts"),
+            ],
+            sources: vec![PathBuf::from("src/core.ts")],
+            distances,
+            trigger_reason: Some("Changed base ref main".to_string()),
+        };
+
+        let drivers = vec![(PathBuf::from("src/core.ts"), 2)];
+        let md = format_impact_markdown(&result, 10, 40, &drivers);
+
+        assert!(md.contains("## Scopetest Affected Summary"));
+        assert!(md.contains("Changed base ref main"));
+        assert!(md.contains("| Tests | 3 | 10 | 30.0% |"));
+        assert!(md.contains("| Sources | 1 | 40 | 2.5% |"));
+        assert!(md.contains("### Impact Breakdown"));
+        assert!(md.contains("**Skipped tests:** 7 / 10 (70.0% skipped)"));
+        assert!(md.contains("**Directly modified tests:** 1"));
+        assert!(md.contains("**Direct dependent tests (hop 1):** 1"));
+        assert!(md.contains("**Transitive dependent tests (hop 2+):** 1"));
+        assert!(md.contains("### Top Drivers"));
+        assert!(md.contains("- `src/core.ts` (2 tests)"));
+        assert!(md.contains("### Affected Tests (3)"));
+
+        // Verify breakdown appears between the table and Top Drivers
+        let table_pos = md.find("| Sources |").unwrap();
+        let breakdown_pos = md.find("### Impact Breakdown").unwrap();
+        let drivers_pos = md.find("### Top Drivers").unwrap();
+        assert!(table_pos < breakdown_pos && breakdown_pos < drivers_pos);
+    }
+}

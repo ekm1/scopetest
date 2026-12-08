@@ -42,9 +42,10 @@ postcard = { version = "1.2", features = ["use-std"] }
 # Hashing
 blake3 = "1.8"
 
-# File system
+# File system & Watching
 globset = "0.4"
 ignore = "0.4"
+notify = "9.0"
 
 # Parallelism
 rayon = "1.12"
