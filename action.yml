@@ -1,0 +1,306 @@
+name: 'scopetest'
+description: 'Select and shard only tests affected by code changes in JS/TS monorepos'
+author: 'ekm1'
+
+branding:
+  icon: 'crosshair'
+  color: 'orange'
+
+inputs:
+  base:
+    description: 'Git reference to compare against (branch, commit, or tag)'
+    required: false
+  since:
+    description: 'Find changes since this commit (commit..HEAD range; conflicts with base)'
+    required: false
+  root:
+    description: 'Project root directory'
+    required: false
+    default: '.'
+  format:
+    description: 'Output format for tests, sources, and packages outputs (paths, list, json, markdown)'
+    required: false
+    default: 'paths'
+  threshold:
+    description: 'Fallback to all tests if affected count or percentage exceeds value (e.g. "100" or "50%")'
+    required: false
+  shard:
+    description: 'Split affected tests into 1-indexed CI shard K/N (e.g. "1/4")'
+    required: false
+  timing-report:
+    description: 'Path to Jest JSON or JUnit XML timing report for duration-balanced sharding'
+    required: false
+  order:
+    description: 'Order of affected tests: alpha or distance'
+    required: false
+  symbol-level:
+    description: 'Enable intra-file symbol-level AST diffing'
+    required: false
+    default: 'false'
+  ignore-type-imports:
+    description: 'Ignore TypeScript type-only imports when propagating affected files'
+    required: false
+    default: 'false'
+  coverage-map:
+    description: 'Path to a runtime coverage map file to merge with static dependency edges'
+    required: false
+  no-barrel-expand:
+    description: 'Disable barrel import expansion'
+    required: false
+    default: 'false'
+  cache:
+    description: 'Cache .scopetest/cache.bin across workflow runs with actions/cache'
+    required: false
+    default: 'true'
+  comment-pr:
+    description: 'Post or update a sticky Markdown impact report comment on pull requests'
+    required: false
+    default: 'false'
+  version:
+    description: 'Version of scopetest-cli to install from npm'
+    required: false
+    default: 'latest'
+  github-token:
+    description: 'GitHub token used to post/update pull request impact comments'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  tests:
+    description: 'Affected test files formatted according to the format input'
+    value: ${{ steps.run.outputs.tests }}
+  sources:
+    description: 'Affected source files formatted according to the format input'
+    value: ${{ steps.run.outputs.sources }}
+  packages:
+    description: 'Affected workspace package names formatted according to the format input'
+    value: ${{ steps.run.outputs.packages }}
+  affected-count:
+    description: 'Number of affected test files'
+    value: ${{ steps.run.outputs.affected-count }}
+  total-count:
+    description: 'Total number of test files in the dependency graph'
+    value: ${{ steps.run.outputs.total-count }}
+  has-affected:
+    description: 'Whether at least one test file is affected ("true" or "false")'
+    value: ${{ steps.run.outputs.has-affected }}
+  trigger-reason:
+    description: 'Reason for global/package invalidation or threshold fallback, if triggered'
+    value: ${{ steps.run.outputs.trigger-reason }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Restore scopetest graph cache
+      if: inputs.cache == 'true'
+      uses: actions/cache@v4
+      with:
+        path: ${{ inputs.root }}/.scopetest/cache.bin
+        key: scopetest-${{ runner.os }}-${{ hashFiles('**/tsconfig*.json', '**/.scopetestrc.json', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock') }}-${{ github.sha }}
+        restore-keys: |
+          scopetest-${{ runner.os }}-${{ hashFiles('**/tsconfig*.json', '**/.scopetestrc.json', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock') }}-
+          scopetest-${{ runner.os }}-
+
+    - name: Install scopetest-cli
+      shell: bash
+      env:
+        SCOPETEST_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        VERSION="${SCOPETEST_VERSION:-latest}"
+        INSTALL_DIR="${RUNNER_TEMP:-/tmp}/scopetest-cli"
+        mkdir -p "$INSTALL_DIR"
+        npm install --silent --no-audit --no-fund --prefix "$INSTALL_DIR" "scopetest-cli@${VERSION}"
+        echo "${INSTALL_DIR}/node_modules/.bin" >> "$GITHUB_PATH"
+
+    - name: Run scopetest affected
+      id: run
+      shell: bash
+      env:
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_SINCE: ${{ inputs.since }}
+        INPUT_ROOT: ${{ inputs.root }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_THRESHOLD: ${{ inputs.threshold }}
+        INPUT_SHARD: ${{ inputs.shard }}
+        INPUT_TIMING_REPORT: ${{ inputs.timing-report }}
+        INPUT_ORDER: ${{ inputs.order }}
+        INPUT_SYMBOL_LEVEL: ${{ inputs.symbol-level }}
+        INPUT_IGNORE_TYPE_IMPORTS: ${{ inputs.ignore-type-imports }}
+        INPUT_COVERAGE_MAP: ${{ inputs.coverage-map }}
+        INPUT_NO_BARREL_EXPAND: ${{ inputs.no-barrel-expand }}
+        INPUT_CACHE: ${{ inputs.cache }}
+      run: |
+        set -euo pipefail
+
+        ARGS=("affected" "-f" "json")
+
+        if [ -n "$INPUT_ROOT" ]; then
+          ARGS+=("--root" "$INPUT_ROOT")
+        fi
+        if [ -n "$INPUT_BASE" ]; then
+          ARGS+=("--base" "$INPUT_BASE")
+        fi
+        if [ -n "$INPUT_SINCE" ]; then
+          ARGS+=("--since" "$INPUT_SINCE")
+        fi
+        if [ -n "$INPUT_THRESHOLD" ]; then
+          ARGS+=("--threshold" "$INPUT_THRESHOLD")
+        fi
+        if [ -n "$INPUT_SHARD" ]; then
+          ARGS+=("--shard" "$INPUT_SHARD")
+        fi
+        if [ -n "$INPUT_TIMING_REPORT" ]; then
+          ARGS+=("--timing-report" "$INPUT_TIMING_REPORT")
+        fi
+        if [ -n "$INPUT_ORDER" ]; then
+          ARGS+=("--order" "$INPUT_ORDER")
+        fi
+        if [ "$INPUT_SYMBOL_LEVEL" = "true" ]; then
+          ARGS+=("--symbol-level")
+        fi
+        if [ "$INPUT_IGNORE_TYPE_IMPORTS" = "true" ]; then
+          ARGS+=("--ignore-type-imports")
+        fi
+        if [ -n "$INPUT_COVERAGE_MAP" ]; then
+          ARGS+=("--coverage-map" "$INPUT_COVERAGE_MAP")
+        fi
+        if [ "$INPUT_NO_BARREL_EXPAND" = "true" ]; then
+          ARGS+=("--no-barrel-expand")
+        fi
+        if [ "$INPUT_CACHE" = "false" ]; then
+          ARGS+=("--no-cache")
+        fi
+
+        JSON_OUTPUT="$(scopetest "${ARGS[@]}")"
+
+        FMT="$(printf '%s' "${INPUT_FORMAT:-paths}" | tr '[:upper:]' '[:lower:]')"
+        case "$FMT" in
+          paths|jest|vitest)
+            TESTS="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.tests // []) | join(" ")')"
+            SOURCES="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.sources // []) | join(" ")')"
+            PACKAGES="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.packages // []) | join(" ")')"
+            ;;
+          list)
+            TESTS="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.tests // []) | join("\n")')"
+            SOURCES="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.sources // []) | join("\n")')"
+            PACKAGES="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.packages // []) | join("\n")')"
+            ;;
+          json)
+            TESTS="$(printf '%s' "$JSON_OUTPUT" | jq -c '.tests // []')"
+            SOURCES="$(printf '%s' "$JSON_OUTPUT" | jq -c '.sources // []')"
+            PACKAGES="$(printf '%s' "$JSON_OUTPUT" | jq -c '.packages // []')"
+            ;;
+          md|markdown)
+            TESTS="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.tests // []) | map("- `" + . + "`") | join("\n")')"
+            SOURCES="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.sources // []) | map("- `" + . + "`") | join("\n")')"
+            PACKAGES="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.packages // []) | map("- `" + . + "`") | join("\n")')"
+            ;;
+          *)
+            echo "::error::Unsupported format '${INPUT_FORMAT}'. Use: paths, list, json, or markdown."
+            exit 1
+            ;;
+        esac
+
+        AFFECTED_COUNT="$(printf '%s' "$JSON_OUTPUT" | jq -r '.stats.affected_tests // ((.tests // []) | length)')"
+        TOTAL_COUNT="$(printf '%s' "$JSON_OUTPUT" | jq -r '.stats.total_tests // 0')"
+        TRIGGER_REASON="$(printf '%s' "$JSON_OUTPUT" | jq -r '.trigger_reason // ""')"
+
+        if [ "$AFFECTED_COUNT" -gt 0 ]; then
+          HAS_AFFECTED="true"
+        else
+          HAS_AFFECTED="false"
+        fi
+
+        write_output() {
+          local name="$1"
+          local value="$2"
+          if [[ "$value" == *$'\n'* ]]; then
+            local delimiter="SCOPETEST_EOF_$(date +%s)_$$_${RANDOM}"
+            {
+              printf '%s<<%s\n' "$name" "$delimiter"
+              printf '%s\n' "$value"
+              printf '%s\n' "$delimiter"
+            } >> "$GITHUB_OUTPUT"
+          else
+            printf '%s=%s\n' "$name" "$value" >> "$GITHUB_OUTPUT"
+          fi
+        }
+
+        write_output "tests" "$TESTS"
+        write_output "sources" "$SOURCES"
+        write_output "packages" "$PACKAGES"
+        write_output "affected-count" "$AFFECTED_COUNT"
+        write_output "total-count" "$TOTAL_COUNT"
+        write_output "has-affected" "$HAS_AFFECTED"
+        write_output "trigger-reason" "$TRIGGER_REASON"
+
+        echo "scopetest: ${AFFECTED_COUNT}/${TOTAL_COUNT} affected test(s) (has-affected=${HAS_AFFECTED})"
+        if [ -n "$TRIGGER_REASON" ]; then
+          echo "Trigger reason: ${TRIGGER_REASON}"
+        fi
+
+    - name: Comment PR with impact report
+      if: inputs.comment-pr == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        INPUT_BASE: ${{ inputs.base }}
+        INPUT_SINCE: ${{ inputs.since }}
+        INPUT_ROOT: ${{ inputs.root }}
+        INPUT_SYMBOL_LEVEL: ${{ inputs.symbol-level }}
+        INPUT_IGNORE_TYPE_IMPORTS: ${{ inputs.ignore-type-imports }}
+        INPUT_COVERAGE_MAP: ${{ inputs.coverage-map }}
+        INPUT_NO_BARREL_EXPAND: ${{ inputs.no-barrel-expand }}
+        INPUT_CACHE: ${{ inputs.cache }}
+      run: |
+        set -euo pipefail
+
+        IMPACT_ARGS=("impact")
+
+        if [ -n "$INPUT_ROOT" ]; then
+          IMPACT_ARGS+=("--root" "$INPUT_ROOT")
+        fi
+        if [ -n "$INPUT_BASE" ]; then
+          IMPACT_ARGS+=("--base" "$INPUT_BASE")
+        fi
+        if [ -n "$INPUT_SINCE" ]; then
+          IMPACT_ARGS+=("--since" "$INPUT_SINCE")
+        fi
+        if [ "$INPUT_SYMBOL_LEVEL" = "true" ]; then
+          IMPACT_ARGS+=("--symbol-level")
+        fi
+        if [ "$INPUT_IGNORE_TYPE_IMPORTS" = "true" ]; then
+          IMPACT_ARGS+=("--ignore-type-imports")
+        fi
+        if [ -n "$INPUT_COVERAGE_MAP" ] && scopetest impact --help 2>&1 | grep -q -- '--coverage-map'; then
+          IMPACT_ARGS+=("--coverage-map" "$INPUT_COVERAGE_MAP")
+        fi
+        if [ "$INPUT_NO_BARREL_EXPAND" = "true" ]; then
+          IMPACT_ARGS+=("--no-barrel-expand")
+        fi
+        if [ "$INPUT_CACHE" = "false" ]; then
+          IMPACT_ARGS+=("--no-cache")
+        fi
+
+        MARKER="<!-- scopetest-impact-report -->"
+        BODY_FILE="$(mktemp)"
+        trap 'rm -f "$BODY_FILE"' EXIT
+
+        {
+          printf '%s\n' "$MARKER"
+          scopetest "${IMPACT_ARGS[@]}"
+        } > "$BODY_FILE"
+
+        COMMENT_ID="$(
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" \
+            --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" 2>/dev/null | tail -n 1 || true
+        )"
+
+        if [ -n "$COMMENT_ID" ]; then
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}" \
+            -F "body=@${BODY_FILE}" >/dev/null
+        else
+          gh pr comment "$PR_NUMBER" --body-file "$BODY_FILE"
+        fi

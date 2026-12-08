@@ -1,5 +1,6 @@
 # Rust
 /target/
+/napi/target/
 
 # IDE
 .idea/

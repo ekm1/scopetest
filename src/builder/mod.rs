@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use crate::barrel::BarrelAnalyzer;
 use crate::config::Config;
+use crate::frontend::FrontendRegistry;
 use crate::graph::{DependencyGraph, EdgeData, EdgeKind, FileId, FileNode, NodeKind, SymbolSet};
 use crate::parser::{self, FileExports, ImportInfo, ImportType, ParsedFile};
 use crate::resolver::{PathResolver, ResolveOutcome};
@@ -40,6 +41,7 @@ pub struct GraphBuilder {
     root: PathBuf,
     config: Config,
     resolver: Arc<PathResolver>,
+    registry: FrontendRegistry,
 }
 
 impl GraphBuilder {
@@ -50,12 +52,34 @@ impl GraphBuilder {
             config.extensions.clone(),
             config.asset_extensions.clone(),
         ));
+        let registry = FrontendRegistry::with_default_js_ts(resolver.clone(), &config);
 
         Self {
             root: canonical_root,
             config,
             resolver,
+            registry,
         }
+    }
+
+    pub fn with_registry(
+        root: PathBuf,
+        config: Config,
+        resolver: Arc<PathResolver>,
+        registry: FrontendRegistry,
+    ) -> Self {
+        let canonical_root = std::fs::canonicalize(&root).unwrap_or(root);
+
+        Self {
+            root: canonical_root,
+            config,
+            resolver,
+            registry,
+        }
+    }
+
+    pub fn registry(&self) -> &FrontendRegistry {
+        &self.registry
     }
 
     pub fn resolver(&self) -> &Arc<PathResolver> {
@@ -126,7 +150,8 @@ impl GraphBuilder {
             let rel = path.strip_prefix(&self.root).unwrap_or(path);
             let norm_rel = DependencyGraph::normalize_rel_path(rel);
 
-            if !(self.config.is_supported_extension(&norm_rel)
+            if !(self.registry.is_supported(&norm_rel)
+                || self.config.is_supported_extension(&norm_rel)
                 || self.config.is_asset_extension(&norm_rel))
             {
                 continue;
@@ -341,7 +366,9 @@ impl GraphBuilder {
         let mut queue = VecDeque::new();
 
         for path in triggers {
-            if (graph.barrel_importers().contains_key(path) || self.config.is_barrel_filename(path))
+            if (graph.barrel_importers().contains_key(path)
+                || self.registry.is_barrel_filename(path)
+                || self.config.is_barrel_filename(path))
                 && queued_barrels.insert(path.clone())
             {
                 queue.push_back(path.clone());
@@ -362,6 +389,7 @@ impl GraphBuilder {
                     if let Some(dep_path) = graph.get_file_path(dep_id) {
                         let dep_path = dep_path.to_path_buf();
                         if (graph.barrel_importers().contains_key(&dep_path)
+                            || self.registry.is_barrel_filename(&dep_path)
                             || self.config.is_barrel_filename(&dep_path))
                             && queued_barrels.insert(dep_path.clone())
                         {
@@ -395,7 +423,8 @@ impl GraphBuilder {
                     }
                 };
 
-                let is_supported = self.config.is_supported_extension(&norm_rel);
+                let is_supported = self.registry.is_supported(&norm_rel)
+                    || self.config.is_supported_extension(&norm_rel);
                 let (is_test, kind, parsed) = if is_supported {
                     let is_test = self.config.is_test_file(&norm_rel);
                     let kind = if is_test {
@@ -404,7 +433,11 @@ impl GraphBuilder {
                         NodeKind::Source
                     };
                     let text = String::from_utf8_lossy(&bytes);
-                    let parsed = match parser::parse_source_full(&text, &abs_path) {
+                    let parsed = match self
+                        .registry
+                        .parse_file(&norm_rel, &text)
+                        .unwrap_or_else(|| parser::parse_source_full(&text, &abs_path))
+                    {
                         Ok(p) => p,
                         Err(e) => {
                             eprintln!("Warning: Failed to parse {}: {}", norm_rel.display(), e);
@@ -447,7 +480,7 @@ impl GraphBuilder {
                 let resolved = imports
                     .into_iter()
                     .map(|import| {
-                        let outcome = self.resolver.resolve_outcome(&abs_path, &import.source);
+                        let outcome = self.registry.resolve_import(&abs_path, &import.source);
                         (import, outcome)
                     })
                     .collect();
@@ -1095,5 +1128,243 @@ export const app = (p: Props) => [React, p, ghost];
         let second = builder.update_incremental(&mut graph).unwrap();
         assert_eq!(second.updated_count, 0);
         assert!(second.deleted_dependents.is_empty());
+    }
+
+    struct CustomPythonFrontend {
+        extensions: Vec<String>,
+        modules: HashMap<String, PathBuf>,
+    }
+
+    impl CustomPythonFrontend {
+        fn new(modules: HashMap<String, PathBuf>) -> Self {
+            Self {
+                extensions: vec![".py".to_string()],
+                modules,
+            }
+        }
+    }
+
+    impl crate::frontend::LanguageFrontend for CustomPythonFrontend {
+        fn name(&self) -> &'static str {
+            "python"
+        }
+
+        fn extensions(&self) -> &[String] {
+            &self.extensions
+        }
+
+        fn parse_file(
+            &self,
+            _rel_path: &Path,
+            source: &str,
+        ) -> Result<ParsedFile, crate::parser::ParseError> {
+            let mut imports = Vec::new();
+            for line in source.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix("from ")
+                    && let Some((module, imported)) = rest.split_once(" import ")
+                {
+                    let named_imports: Vec<String> = imported
+                        .split(',')
+                        .map(|part| part.trim().to_string())
+                        .filter(|name| !name.is_empty())
+                        .collect();
+                    imports.push(ImportInfo {
+                        source: module.trim().to_string(),
+                        import_type: ImportType::StaticImport,
+                        named_imports,
+                        type_only_named_imports: Vec::new(),
+                        is_namespace: false,
+                        has_default: false,
+                        is_type_only: false,
+                        span: (0, 0),
+                    });
+                } else if let Some(module) = trimmed.strip_prefix("import ") {
+                    imports.push(ImportInfo {
+                        source: module.trim().to_string(),
+                        import_type: ImportType::StaticImport,
+                        named_imports: Vec::new(),
+                        type_only_named_imports: Vec::new(),
+                        is_namespace: true,
+                        has_default: false,
+                        is_type_only: false,
+                        span: (0, 0),
+                    });
+                }
+            }
+
+            Ok(ParsedFile {
+                imports,
+                exports: FileExports::default(),
+                warnings: Vec::new(),
+            })
+        }
+
+        fn resolve_import(&self, _from_abs: &Path, specifier: &str) -> ResolveOutcome {
+            if let Some(target) = self.modules.get(specifier) {
+                ResolveOutcome::Internal(target.clone())
+            } else if specifier.starts_with('.') {
+                ResolveOutcome::Unresolved(specifier.to_string())
+            } else {
+                ResolveOutcome::External(specifier.to_string())
+            }
+        }
+
+        fn is_barrel_filename(&self, path: &Path) -> bool {
+            path.file_name().and_then(|n| n.to_str()) == Some("__init__.py")
+        }
+    }
+
+    #[test]
+    fn test_with_registry_custom_python_frontend_alongside_ts() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        let py = temp.path().join("py");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&py).unwrap();
+
+        fs::write(src.join("helper.ts"), "export const answer = 42;\n").unwrap();
+        fs::write(
+            src.join("app.spec.ts"),
+            "import { answer } from './helper';\nexport const check = answer;\n",
+        )
+        .unwrap();
+
+        fs::write(
+            py.join("math_utils.py"),
+            "def double(x):\n    return x * 2\n",
+        )
+        .unwrap();
+        fs::write(
+            py.join("service.py"),
+            "from py.math_utils import double\nimport requests\nfrom .missing import nope\n",
+        )
+        .unwrap();
+        fs::write(py.join("test_service.py"), "from py.service import run\n").unwrap();
+
+        let mut config = Config::default();
+        config.test_patterns.push("**/test_*.py".to_string());
+        config.compile().unwrap();
+
+        let resolver = Arc::new(PathResolver::with_extensions(
+            temp.path().to_path_buf(),
+            config.extensions.clone(),
+            config.asset_extensions.clone(),
+        ));
+        let mut registry = FrontendRegistry::with_default_js_ts(Arc::clone(&resolver), &config);
+        let mut py_modules = HashMap::new();
+        py_modules.insert(
+            "py.math_utils".to_string(),
+            PathBuf::from("py/math_utils.py"),
+        );
+        py_modules.insert("py.service".to_string(), PathBuf::from("py/service.py"));
+        registry.register(Arc::new(CustomPythonFrontend::new(py_modules)));
+
+        let builder =
+            GraphBuilder::with_registry(temp.path().to_path_buf(), config, resolver, registry);
+
+        assert_eq!(builder.registry().frontend_names(), vec!["js-ts", "python"]);
+        assert!(builder.registry().is_supported(Path::new("py/service.py")));
+        assert!(
+            builder
+                .registry()
+                .is_barrel_filename(Path::new("py/__init__.py"))
+        );
+
+        let discovered = builder.discover_files().unwrap();
+        assert_eq!(
+            discovered,
+            vec![
+                PathBuf::from("py/math_utils.py"),
+                PathBuf::from("py/service.py"),
+                PathBuf::from("py/test_service.py"),
+                PathBuf::from("src/app.spec.ts"),
+                PathBuf::from("src/helper.ts"),
+            ]
+        );
+
+        let graph = builder.build().unwrap();
+        assert_eq!(graph.file_count(), 5);
+
+        let py_math_id = graph.get_file_id(Path::new("py/math_utils.py")).unwrap();
+        let py_service_id = graph.get_file_id(Path::new("py/service.py")).unwrap();
+        let py_test_id = graph.get_file_id(Path::new("py/test_service.py")).unwrap();
+        let ts_helper_id = graph.get_file_id(Path::new("src/helper.ts")).unwrap();
+        let ts_test_id = graph.get_file_id(Path::new("src/app.spec.ts")).unwrap();
+
+        assert_eq!(
+            graph.get_file_node(py_math_id).unwrap().kind,
+            NodeKind::Source
+        );
+        assert_eq!(
+            graph.get_file_node(py_service_id).unwrap().kind,
+            NodeKind::Source
+        );
+        assert_eq!(
+            graph.get_file_node(py_test_id).unwrap().kind,
+            NodeKind::Test
+        );
+        assert_eq!(
+            graph.get_file_node(ts_helper_id).unwrap().kind,
+            NodeKind::Source
+        );
+        assert_eq!(
+            graph.get_file_node(ts_test_id).unwrap().kind,
+            NodeKind::Test
+        );
+
+        let py_service_edges = graph.get_dependencies_with_edges(py_service_id);
+        let py_math_edge = py_service_edges
+            .iter()
+            .find(|(id, _)| *id == py_math_id)
+            .unwrap()
+            .1;
+        assert_eq!(py_math_edge.kind, EdgeKind::Direct);
+        assert_eq!(
+            py_math_edge.symbols,
+            SymbolSet::Named(vec!["double".to_string()])
+        );
+
+        let py_test_edges = graph.get_dependencies_with_edges(py_test_id);
+        let py_service_edge = py_test_edges
+            .iter()
+            .find(|(id, _)| *id == py_service_id)
+            .unwrap()
+            .1;
+        assert_eq!(py_service_edge.kind, EdgeKind::Direct);
+        assert_eq!(
+            py_service_edge.symbols,
+            SymbolSet::Named(vec!["run".to_string()])
+        );
+
+        assert_eq!(
+            graph.get_external_deps(Path::new("py/service.py")),
+            &["requests".to_string()]
+        );
+        assert_eq!(
+            graph.get_unresolved_imports(Path::new("py/service.py")),
+            &[".missing".to_string()]
+        );
+
+        let ts_test_edges = graph.get_dependencies_with_edges(ts_test_id);
+        let ts_helper_edge = ts_test_edges
+            .iter()
+            .find(|(id, _)| *id == ts_helper_id)
+            .unwrap()
+            .1;
+        assert_eq!(ts_helper_edge.kind, EdgeKind::Direct);
+        assert_eq!(
+            ts_helper_edge.symbols,
+            SymbolSet::Named(vec!["answer".to_string()])
+        );
+
+        let py_dependents = graph.get_transitive_dependents(&[py_math_id]);
+        assert!(py_dependents.contains(&py_service_id));
+        assert!(py_dependents.contains(&py_test_id));
+        assert!(!py_dependents.contains(&ts_test_id));
+
+        let ts_dependents = graph.get_transitive_dependents(&[ts_helper_id]);
+        assert!(ts_dependents.contains(&ts_test_id));
+        assert!(!ts_dependents.contains(&py_test_id));
     }
 }

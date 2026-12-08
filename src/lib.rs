@@ -4,8 +4,10 @@ pub mod barrel;
 pub mod builder;
 pub mod cache;
 pub mod config;
+pub mod coverage;
 pub mod diagnostics;
 pub mod frameworks;
+pub mod frontend;
 pub mod git;
 pub mod graph;
 pub mod invalidation;
@@ -36,6 +38,7 @@ pub use barrel::{
 };
 pub use builder::{BuildError, GraphBuilder, IncrementalUpdate};
 pub use config::Config;
+pub use coverage::{CoverageError, load_coverage_edges, merge_coverage_into_graph};
 pub use diagnostics::{
     DoctorReport, FileInspection, VerifyReport, inspect_file, parse_baseline_tests, run_doctor,
     verify_against_baseline,
@@ -43,6 +46,7 @@ pub use diagnostics::{
 pub use frameworks::{
     apply_framework_edges, extract_sfc_scripts, is_sfc_file, sfc_uses_typescript,
 };
+pub use frontend::{FrontendRegistry, JsTsFrontend, LanguageFrontend};
 pub use graph::{
     DependencyGraph, EdgeData, EdgeKind, FileId, FileNode, GraphError, NodeKind, SymbolSet,
 };

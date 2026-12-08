@@ -128,6 +128,10 @@ struct AffectedArgs {
     #[arg(long, value_name = "PATH", aliases = ["junit", "jest-timings"])]
     timing_report: Option<PathBuf>,
 
+    /// Path to runtime coverage map JSON (or V8 coverage dir) to merge runtime-only edges
+    #[arg(long, value_name = "PATH")]
+    coverage_map: Option<PathBuf>,
+
     /// Output affected workspace package names instead of file paths
     #[arg(long)]
     packages: bool,
@@ -177,6 +181,10 @@ struct WhyArgs {
     /// Ignore type-only imports when tracing dependency paths
     #[arg(long)]
     ignore_type_imports: bool,
+
+    /// Path to runtime coverage map JSON (or V8 coverage dir) to merge runtime-only edges
+    #[arg(long, value_name = "PATH")]
+    coverage_map: Option<PathBuf>,
 
     /// Show all paths, not just the shortest
     #[arg(long)]
@@ -283,6 +291,10 @@ struct VerifyArgs {
     #[arg(long)]
     symbol_level: bool,
 
+    /// Path to runtime coverage map JSON (or V8 coverage dir) to merge runtime-only edges
+    #[arg(long, value_name = "PATH")]
+    coverage_map: Option<PathBuf>,
+
     /// Output format: text or json
     #[arg(short, long, default_value = "text", value_name = "FMT")]
     format: String,
@@ -309,6 +321,10 @@ struct StatsArgs {
     /// Disable barrel import expansion
     #[arg(long)]
     no_barrel_expand: bool,
+
+    /// Path to runtime coverage map JSON (or V8 coverage dir) to merge runtime-only edges
+    #[arg(long, value_name = "PATH")]
+    coverage_map: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -380,6 +396,10 @@ struct ImpactArgs {
     /// Enable intra-file symbol-level change analysis
     #[arg(long)]
     symbol_level: bool,
+
+    /// Path to runtime coverage map JSON (or V8 coverage dir) to merge runtime-only edges
+    #[arg(long, value_name = "PATH")]
+    coverage_map: Option<PathBuf>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -426,6 +446,10 @@ enum Commands {
         /// Disable barrel import expansion
         #[arg(long)]
         no_barrel_expand: bool,
+
+        /// Path to runtime coverage map JSON (or V8 coverage dir) to merge runtime-only edges
+        #[arg(long, value_name = "PATH")]
+        coverage_map: Option<PathBuf>,
 
         /// Print phase timings to stderr
         #[arg(long)]
@@ -651,8 +675,9 @@ fn main() -> ExitCode {
         Commands::Build {
             root,
             no_barrel_expand,
+            coverage_map,
             timings,
-        } => run_build(root, no_barrel_expand, timings),
+        } => run_build(root, no_barrel_expand, coverage_map, timings),
         Commands::Barrel { action } => run_barrel(action),
         Commands::Doctor(args) => run_doctor(&args),
         Commands::Inspect(args) => run_inspect(&args),
@@ -793,6 +818,28 @@ fn load_graph_with_builder(
         }
         Ok((g, HashSet::new()))
     }
+}
+
+fn apply_coverage_map(
+    root: &Path,
+    graph: &mut DependencyGraph,
+    coverage_map: Option<&Path>,
+    verbose: bool,
+) -> Result<usize> {
+    let Some(cov_path) = coverage_map else {
+        return Ok(0);
+    };
+    let cwd = std::env::current_dir()?;
+    let resolved = resolve_existing_or_root_path(root, &cwd, cov_path);
+    let edges = scopetest::coverage::load_coverage_edges(&resolved, root)?;
+    let merged = scopetest::coverage::merge_coverage_into_graph(graph, root, &edges);
+    if verbose {
+        eprintln!(
+            "Merged {merged} runtime coverage edge(s) from {}",
+            resolved.display()
+        );
+    }
+    Ok(merged)
 }
 
 fn parse_threshold(raw: &str) -> Result<ThresholdSpec> {
@@ -1021,13 +1068,19 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
     let cache = CacheManager::new(&root);
     let builder = GraphBuilder::new(root.clone(), config.clone());
 
-    let (graph, deleted_dependents) = load_graph_with_builder(
+    let (mut graph, deleted_dependents) = load_graph_with_builder(
         &builder,
         &config,
         &cache,
         args.no_cache,
         args.verbose,
         args.timings,
+    )?;
+    apply_coverage_map(
+        &root,
+        &mut graph,
+        args.coverage_map.as_deref(),
+        args.verbose,
     )?;
 
     let changes_start = Instant::now();
@@ -1580,7 +1633,8 @@ fn evaluate_why(args: &WhyArgs) -> Result<EvaluatedWhy> {
     let ignore_type_only = config.ignore_type_imports || args.ignore_type_imports;
     let cache = CacheManager::new(&root);
 
-    let (graph, _) = load_graph(&root, &config, &cache, args.no_cache, false, false)?;
+    let (mut graph, _) = load_graph(&root, &config, &cache, args.no_cache, false, false)?;
+    apply_coverage_map(&root, &mut graph, args.coverage_map.as_deref(), false)?;
 
     let cwd = std::env::current_dir()?;
     let candidate = resolve_existing_or_root_path(&root, &cwd, &args.test);
@@ -1721,7 +1775,12 @@ fn run_why(args: &WhyArgs) -> Result<ExitCode> {
     }
 }
 
-fn run_build(root: Option<PathBuf>, no_barrel_expand: bool, timings: bool) -> Result<ExitCode> {
+fn run_build(
+    root: Option<PathBuf>,
+    no_barrel_expand: bool,
+    coverage_map: Option<PathBuf>,
+    timings: bool,
+) -> Result<ExitCode> {
     let start = Instant::now();
     let root = get_root(root);
     let mut config = Config::load(&root)?;
@@ -1732,8 +1791,9 @@ fn run_build(root: Option<PathBuf>, no_barrel_expand: bool, timings: bool) -> Re
 
     eprintln!("Building dependency graph...");
 
-    let builder = GraphBuilder::new(root, config);
-    let graph = builder.build()?;
+    let builder = GraphBuilder::new(root.clone(), config);
+    let mut graph = builder.build()?;
+    apply_coverage_map(&root, &mut graph, coverage_map.as_deref(), true)?;
 
     eprintln!(
         "Found {} files with {} dependencies",
@@ -2230,6 +2290,7 @@ fn evaluate_verify(args: &VerifyArgs) -> Result<VerifyReport> {
         order: None,
         shard: None,
         timing_report: None,
+        coverage_map: args.coverage_map.clone(),
         packages: false,
         run_workspace_runners: false,
         verbose: false,
@@ -2297,7 +2358,8 @@ fn evaluate_stats(args: &StatsArgs) -> Result<GraphStats> {
         config.expand_barrels = false;
     }
     let cache = CacheManager::new(&root);
-    let (graph, _) = load_graph(&root, &config, &cache, args.no_cache, false, false)?;
+    let (mut graph, _) = load_graph(&root, &config, &cache, args.no_cache, false, false)?;
+    apply_coverage_map(&root, &mut graph, args.coverage_map.as_deref(), false)?;
     Ok(analytics::compute_graph_stats(&graph, args.top))
 }
 
@@ -2363,6 +2425,7 @@ fn evaluate_impact(args: &ImpactArgs) -> Result<String> {
         order: None,
         shard: None,
         timing_report: None,
+        coverage_map: args.coverage_map.clone(),
         packages: false,
         run_workspace_runners: false,
         verbose: false,
@@ -2748,6 +2811,7 @@ mod tests {
             order: None,
             shard: None,
             timing_report: None,
+            coverage_map: None,
             packages: false,
             run_workspace_runners: false,
             verbose: false,
@@ -2888,6 +2952,7 @@ mod tests {
             no_cache: true,
             no_barrel_expand: false,
             ignore_type_imports: false,
+            coverage_map: None,
             all: false,
             format: "json".to_string(),
         };
@@ -3127,6 +3192,7 @@ mod tests {
             order: None,
             shard: None,
             timing_report: None,
+            coverage_map: None,
             packages: false,
             run_workspace_runners: false,
             verbose: false,
@@ -3240,6 +3306,7 @@ mod tests {
             no_barrel_expand: false,
             ignore_type_imports: false,
             symbol_level: false,
+            coverage_map: None,
             format: "text".to_string(),
         };
         assert!(evaluate_verify(&verify_missing_baseline).is_err());
@@ -3836,6 +3903,7 @@ mod tests {
             order: None,
             shard: None,
             timing_report: None,
+            coverage_map: None,
             packages: false,
             run_workspace_runners: false,
             verbose: false,
@@ -3996,6 +4064,7 @@ mod tests {
             root: Some(root.clone()),
             no_cache: true,
             no_barrel_expand: false,
+            coverage_map: None,
         })
         .unwrap();
         assert_eq!(stats.total_files, 4);
@@ -4047,6 +4116,7 @@ mod tests {
             no_barrel_expand: false,
             ignore_type_imports: false,
             symbol_level: false,
+            coverage_map: None,
         })
         .unwrap();
         assert!(report.contains("## Scopetest Affected Summary"));
@@ -4065,10 +4135,297 @@ mod tests {
             no_cache: true,
             no_barrel_expand: false,
             ignore_type_imports: false,
+            coverage_map: None,
             all: false,
             format: "mermaid".to_string(),
         })
         .unwrap();
         assert_eq!(why_code, ExitCode::SUCCESS);
+    }
+
+    #[test]
+    fn test_cli_parsing_coverage_map_across_subcommands() {
+        // Default is None when omitted
+        let aff_default = Cli::try_parse_from(["scopetest", "affected"]).unwrap();
+        match aff_default.command {
+            Commands::Affected(args) => assert!(args.coverage_map.is_none()),
+            _ => panic!("expected Affected command"),
+        }
+
+        // `affected --coverage-map`
+        let aff_cli = Cli::try_parse_from([
+            "scopetest",
+            "affected",
+            "--coverage-map",
+            "coverage/map.json",
+        ])
+        .unwrap();
+        match aff_cli.command {
+            Commands::Affected(args) => {
+                assert_eq!(args.coverage_map, Some(PathBuf::from("coverage/map.json")));
+            }
+            _ => panic!("expected Affected command"),
+        }
+
+        // `why --coverage-map`
+        let why_cli = Cli::try_parse_from([
+            "scopetest",
+            "why",
+            "src/a.spec.ts",
+            "--coverage-map",
+            "coverage/v8",
+        ])
+        .unwrap();
+        match why_cli.command {
+            Commands::Why(args) => {
+                assert_eq!(args.test, PathBuf::from("src/a.spec.ts"));
+                assert_eq!(args.coverage_map, Some(PathBuf::from("coverage/v8")));
+            }
+            _ => panic!("expected Why command"),
+        }
+
+        // `build --coverage-map`
+        let build_cli =
+            Cli::try_parse_from(["scopetest", "build", "--coverage-map", "coverage.json"]).unwrap();
+        match build_cli.command {
+            Commands::Build { coverage_map, .. } => {
+                assert_eq!(coverage_map, Some(PathBuf::from("coverage.json")));
+            }
+            _ => panic!("expected Build command"),
+        }
+
+        // `stats --coverage-map`
+        let stats_cli =
+            Cli::try_parse_from(["scopetest", "stats", "--coverage-map", "cov/stats.json"])
+                .unwrap();
+        match stats_cli.command {
+            Commands::Stats(args) => {
+                assert_eq!(args.coverage_map, Some(PathBuf::from("cov/stats.json")));
+            }
+            _ => panic!("expected Stats command"),
+        }
+
+        // `impact --coverage-map`
+        let impact_cli = Cli::try_parse_from([
+            "scopetest",
+            "impact",
+            "--files",
+            "src/a.ts",
+            "--coverage-map",
+            "cov/impact.json",
+        ])
+        .unwrap();
+        match impact_cli.command {
+            Commands::Impact(args) => {
+                assert_eq!(args.coverage_map, Some(PathBuf::from("cov/impact.json")));
+            }
+            _ => panic!("expected Impact command"),
+        }
+
+        // `verify --coverage-map`
+        let verify_cli = Cli::try_parse_from([
+            "scopetest",
+            "verify",
+            "--baseline-file",
+            "baseline.txt",
+            "--coverage-map",
+            "cov/verify.json",
+        ])
+        .unwrap();
+        match verify_cli.command {
+            Commands::Verify(args) => {
+                assert_eq!(args.coverage_map, Some(PathBuf::from("cov/verify.json")));
+            }
+            _ => panic!("expected Verify command"),
+        }
+    }
+
+    #[test]
+    fn test_coverage_map_execution_across_commands() {
+        let repo = init_git_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        // Runtime-only relationship: plugin.spec.ts does NOT statically import plugin.ts.
+        fs::write(root.join("src/plugin.ts"), "export const plugin = 1;\n").unwrap();
+        fs::write(root.join("src/plugin.spec.ts"), "export const ok = true;\n").unwrap();
+        fs::write(root.join("src/orphan.ts"), "export const orphan = 1;\n").unwrap();
+
+        let cov_rel = PathBuf::from("coverage-map.json");
+        fs::write(
+            root.join(&cov_rel),
+            r#"{"src/plugin.spec.ts": ["src/plugin.ts"]}"#,
+        )
+        .unwrap();
+
+        git_cmd(&root, &["add", "."]);
+        git_cmd(&root, &["commit", "-m", "init"]);
+
+        // 1. Affected: without coverage map -> empty; with coverage map -> selects plugin.spec.ts
+        let affected_base = AffectedArgs {
+            base: None,
+            since: None,
+            staged: false,
+            files: vec![PathBuf::from("src/plugin.ts")],
+            no_untracked: false,
+            format: "paths".to_string(),
+            sources: false,
+            no_cache: true,
+            root: Some(root.clone()),
+            exec: None,
+            fail_fast: false,
+            batch_size: None,
+            threshold: None,
+            no_barrel_expand: false,
+            absolute: false,
+            ignore_type_imports: false,
+            symbol_level: false,
+            order: None,
+            shard: None,
+            timing_report: None,
+            coverage_map: None,
+            packages: false,
+            run_workspace_runners: false,
+            verbose: false,
+            timings: false,
+        };
+        let without_cov = prepare_affected(&affected_base).unwrap();
+        assert!(without_cov.display_tests.is_empty());
+
+        let with_cov = prepare_affected(&AffectedArgs {
+            coverage_map: Some(cov_rel.clone()),
+            ..affected_base.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            with_cov.display_tests,
+            vec![PathBuf::from("src/plugin.spec.ts")]
+        );
+
+        // 2. Stats: without coverage map -> plugin.ts is an orphan; with coverage map -> covered
+        let stats_without = evaluate_stats(&StatsArgs {
+            top: 10,
+            format: "text".to_string(),
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+            coverage_map: None,
+        })
+        .unwrap();
+        assert!(
+            stats_without
+                .orphan_sources
+                .contains(&PathBuf::from("src/plugin.ts"))
+        );
+
+        let stats_with = evaluate_stats(&StatsArgs {
+            top: 10,
+            format: "text".to_string(),
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+            coverage_map: Some(cov_rel.clone()),
+        })
+        .unwrap();
+        assert!(
+            !stats_with
+                .orphan_sources
+                .contains(&PathBuf::from("src/plugin.ts"))
+        );
+        assert!(
+            stats_with
+                .orphan_sources
+                .contains(&PathBuf::from("src/orphan.ts"))
+        );
+
+        // 3. Impact: with coverage map includes plugin.spec.ts
+        let impact_md = evaluate_impact(&ImpactArgs {
+            base: None,
+            since: None,
+            staged: false,
+            files: vec![PathBuf::from("src/plugin.ts")],
+            no_untracked: false,
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+            ignore_type_imports: false,
+            symbol_level: false,
+            coverage_map: Some(cov_rel.clone()),
+        })
+        .unwrap();
+        assert!(impact_md.contains("src/plugin.spec.ts"));
+
+        // 4. Verify: passes when coverage map provides the runtime edge
+        let baseline_path = root.join("baseline.txt");
+        fs::write(&baseline_path, "src/plugin.spec.ts\n").unwrap();
+        let verify_report = evaluate_verify(&VerifyArgs {
+            baseline_file: Some(baseline_path),
+            baseline_cmd: None,
+            base: None,
+            since: None,
+            staged: false,
+            files: vec![PathBuf::from("src/plugin.ts")],
+            no_untracked: false,
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+            ignore_type_imports: false,
+            symbol_level: false,
+            coverage_map: Some(cov_rel.clone()),
+            format: "text".to_string(),
+        })
+        .unwrap();
+        assert!(verify_report.passed);
+        assert_eq!(verify_report.matched_count, 1);
+
+        // 5. Build with coverage map bakes runtime edges into cache.bin
+        let build_code =
+            run_build(Some(root.clone()), false, Some(cov_rel.clone()), false).unwrap();
+        assert_eq!(build_code, ExitCode::SUCCESS);
+
+        let from_cached_build = prepare_affected(&AffectedArgs {
+            no_cache: false,
+            coverage_map: None,
+            ..affected_base
+        })
+        .unwrap();
+        assert_eq!(
+            from_cached_build.display_tests,
+            vec![PathBuf::from("src/plugin.spec.ts")]
+        );
+
+        // 6. Why: modify plugin.ts and trace runtime-only dependency path
+        fs::write(root.join("src/plugin.ts"), "export const plugin = 2;\n").unwrap();
+        let why_without = evaluate_why(&WhyArgs {
+            test: PathBuf::from("src/plugin.spec.ts"),
+            base: Some("main".to_string()),
+            since: None,
+            staged: false,
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+            ignore_type_imports: false,
+            coverage_map: None,
+            all: false,
+            format: "text".to_string(),
+        })
+        .unwrap();
+        assert_eq!(why_without.result, WhyResult::NotAffected);
+
+        let why_with = evaluate_why(&WhyArgs {
+            test: PathBuf::from("src/plugin.spec.ts"),
+            base: Some("main".to_string()),
+            since: None,
+            staged: false,
+            root: Some(root),
+            no_cache: true,
+            no_barrel_expand: false,
+            ignore_type_imports: false,
+            coverage_map: Some(cov_rel),
+            all: false,
+            format: "text".to_string(),
+        })
+        .unwrap();
+        assert!(matches!(why_with.result, WhyResult::Affected(_)));
     }
 }

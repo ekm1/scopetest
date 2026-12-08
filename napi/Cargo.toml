@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "scopetest-napi"
+version = "1.0.0-next.0"
+edition = "2024"
+description = "Programmatic Node.js NAPI bindings for scopetest"
+license = "MIT"
+repository = "https://github.com/ekm1/scopetest"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+scopetest = { path = ".." }
+napi = { version = "3", features = ["serde-json"] }
+napi-derive = "3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[build-dependencies]
+napi-build = "2"
