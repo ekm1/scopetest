@@ -1,6 +1,6 @@
 {
   "name": "scopetest-cli",
-  "version": "0.2.1",
+  "version": "1.0.0-next.0",
   "description": "Smart test selector - run only tests affected by code changes",
   "license": "MIT",
   "repository": {
@@ -23,7 +23,16 @@
     "bin",
     "binaries"
   ],
+  "optionalDependencies": {
+    "@scopetest-cli/darwin-arm64": "1.0.0-next.0",
+    "@scopetest-cli/darwin-x64": "1.0.0-next.0",
+    "@scopetest-cli/linux-arm64-gnu": "1.0.0-next.0",
+    "@scopetest-cli/linux-arm64-musl": "1.0.0-next.0",
+    "@scopetest-cli/linux-x64-gnu": "1.0.0-next.0",
+    "@scopetest-cli/linux-x64-musl": "1.0.0-next.0",
+    "@scopetest-cli/win32-x64": "1.0.0-next.0"
+  },
   "engines": {
-    "node": ">=14"
+    "node": ">=18"
   }
 }
