@@ -70,6 +70,7 @@ impl CacheManager {
 
     pub fn save(&self, graph: &DependencyGraph) -> Result<(), CacheError> {
         fs::create_dir_all(&self.cache_dir).map_err(|e| CacheError::WriteError(e.to_string()))?;
+        self.ensure_gitignore();
 
         let serialized = graph.serialize();
         let data = postcard::to_allocvec(&serialized)
@@ -90,6 +91,18 @@ impl CacheManager {
         }
 
         Ok(())
+    }
+
+    /// Keeps the cache directory out of `git status` and out of untracked-file
+    /// change detection. Best effort: a failure here must not fail the save.
+    fn ensure_gitignore(&self) {
+        let path = self.cache_dir.join(".gitignore");
+        if !path.exists() {
+            let _ = fs::write(
+                &path,
+                "# Created by scopetest: the cache is local state.\n*\n",
+            );
+        }
     }
 
     pub fn invalidate(&self) -> Result<(), CacheError> {
@@ -194,6 +207,22 @@ mod tests {
     }
 
     #[test]
+    fn test_cache_save_writes_gitignore_and_keeps_existing_one() {
+        let temp = TempDir::new().unwrap();
+        let cache = CacheManager::new(temp.path());
+        let graph = DependencyGraph::new();
+
+        cache.save(&graph).unwrap();
+        let gitignore = temp.path().join(CACHE_DIR).join(".gitignore");
+        let content = fs::read_to_string(&gitignore).unwrap();
+        assert!(content.lines().any(|l| l.trim() == "*"));
+
+        fs::write(&gitignore, "custom\n").unwrap();
+        cache.save(&graph).unwrap();
+        assert_eq!(fs::read_to_string(&gitignore).unwrap(), "custom\n");
+    }
+
+    #[test]
     fn test_cache_config_mismatch() {
         let temp = TempDir::new().unwrap();
         let cache = CacheManager::new(temp.path());
@@ -249,12 +278,16 @@ mod tests {
         assert!(size > 0);
 
         // Ensure no temporary file remains after atomic rename
-        let entries: Vec<_> = fs::read_dir(temp.path().join(CACHE_DIR))
+        let mut entries: Vec<_> = fs::read_dir(temp.path().join(CACHE_DIR))
             .unwrap()
             .filter_map(Result::ok)
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
-        assert_eq!(entries, vec![CACHE_FILE.to_string()]);
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![".gitignore".to_string(), CACHE_FILE.to_string()]
+        );
 
         cache.invalidate().unwrap();
         assert!(!cache.exists());

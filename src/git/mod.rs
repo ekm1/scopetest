@@ -226,7 +226,15 @@ impl GitChangeDetector {
 
         if include_untracked {
             let untracked = Command::new("git")
-                .args(["ls-files", "-z", "--others", "--exclude-standard"])
+                // Never report scopetest's own cache directory as a change, even in
+                // repositories that do not gitignore it.
+                .args([
+                    "ls-files",
+                    "-z",
+                    "--others",
+                    "--exclude-standard",
+                    "--exclude=.scopetest/",
+                ])
                 .current_dir(&self.project_root)
                 .output()
                 .map_err(|e| GitError::CommandFailed(e.to_string()))?;
@@ -940,6 +948,27 @@ mod tests {
             detector.merge_base_checked("refs/heads/nonexistent"),
             Err(GitError::InvalidRef("refs/heads/nonexistent".to_string()))
         );
+    }
+
+    #[test]
+    fn test_real_repo_untracked_ignores_scopetest_cache_dir() {
+        let repo = init_repo();
+        let src = repo.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.ts"), "export const a = 1;\n").unwrap();
+        git_cmd(repo.path(), &["add", "."]);
+        git_cmd(repo.path(), &["commit", "-m", "base"]);
+
+        // No .gitignore entry for the cache: it must still not count as a change.
+        let cache_dir = repo.path().join(".scopetest");
+        fs::create_dir_all(cache_dir.join("nx")).unwrap();
+        fs::write(cache_dir.join("cache.bin"), b"bin").unwrap();
+        fs::write(cache_dir.join("nx").join("selection.json"), "{}").unwrap();
+        fs::write(src.join("b.ts"), "export const b = 1;\n").unwrap();
+
+        let detector = GitChangeDetector::new(repo.path().to_path_buf()).unwrap();
+        let changes = detector.detect_changes("HEAD").unwrap();
+        assert_eq!(changes.added, vec![PathBuf::from("src/b.ts")]);
     }
 
     #[test]
