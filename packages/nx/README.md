@@ -10,9 +10,14 @@ that import, directly or through barrel files, something that changed.
 
 ## What it adds
 
-- **A `test-affected` target** on every project that has a `jest.config.*` or
-  `vitest.config.*` next to its `project.json` or `package.json`. It runs that
+- **A `test-affected` target** on every project that has a `jest.config.*`,
+  a `vitest.config.*`, or a `vite.config.*` with a `test` block next to its
+  `project.json` or `package.json`. It runs that
   project's tests through Jest or Vitest, keeping only the selected files.
+  Projects nested under that directory with a `project.json` but no config of
+  their own get the target too. They run their own tests through the parent
+  config, the way `@nx/jest:jest` targets that share one `jestConfig` do, and
+  the parent skips their tests.
 - **Extra project dependencies** from scopetest's graph (`createDependencies`).
   This covers imports Nx does not see, for example spec files excluded by
   `.nxignore`, mocks, `import.meta.glob`, workers and imported assets. Nx
@@ -85,7 +90,8 @@ something, for example after the base branch moves. The test suite checks this.
         "dependsOn": ["build"],
         "alwaysRun": ["**/spec/types/**"],
         "dependencies": true,
-        "includeWorkspaceRoot": false
+        "includeWorkspaceRoot": false,
+        "nestedProjects": true
       }
     }
   ]
@@ -99,6 +105,7 @@ something, for example after the base branch moves. The test suite checks this.
 | `alwaysRun` | `[]` | Globs of test files that always run when their project runs. Use it for tests static analysis cannot see into, such as type tests that compile code from strings. |
 | `dependencies` | `true` | Set to `false` to skip adding dependencies from scopetest's graph. |
 | `includeWorkspaceRoot` | `false` | Also add a target for a config file at the workspace root. |
+| `nestedProjects` | `true` | Give nested projects without a config of their own a target that uses the parent config. |
 
 Executor options (set them in `targetDefaults` or `project.json`): `args`
 (extra Jest CLI arguments, for example `["--ci"]`), `vitestOptions` (extra
@@ -109,7 +116,7 @@ Environment variables:
 | Variable | Effect |
 |---|---|
 | `SCOPETEST_BASE` | Git ref to compare against. |
-| `SCOPETEST_RUN_ALL=true` or `SCOPETEST=off` | Run every test. |
+| `SCOPETEST_RUN_ALL=true` (or `1`) or `SCOPETEST=off` | Run every test. |
 | `SCOPETEST_BIN` | Path to the scopetest binary. Default: `node_modules/.bin/scopetest`, then `scopetest` on `PATH`. |
 | `SCOPETEST_ARGS` | Extra arguments for `scopetest affected`, for example `--symbol-level`. |
 
@@ -128,9 +135,37 @@ running anything.
 
 ## Measured on real workspaces
 
-These numbers come from selection only, comparing which spec files would run.
-Each edit appends one export to a source file. The tests of these repositories
-were not run here.
+These numbers come from selection only: they compare which spec files would
+run. The tests of these repositories were not run here.
+
+**Replaying recent history.** For each of the last 30 non-merge commits, Nx
+decides which projects are affected (`nx show projects --affected`), and
+scopetest selects tests for the same diff. The baseline counts every spec file
+in the affected projects. The plugin counts the selected spec files in the
+projects it would run: the ones Nx marks affected, plus the ones the plugin's
+extra dependencies add.
+
+| Workspace | Runner | Spec files run by `nx affected -t test` | With this plugin | Fewer |
+|---|---|---|---|---|
+| spartan (`spartan-ng/spartan`) | Vitest | 4513 | 268 | 94% |
+| Analog (`analogjs/analog`) | Vitest | 6324 | 952 | 85% |
+| TanStack Query (`TanStack/query`) | Vitest | 6215 | 2682 | 57% |
+| angular-eslint (`angular-eslint/angular-eslint`) | Vitest | 1240 | 1063 | 14% |
+| ngxtension (`ngxtension/ngxtension-platform`) | Jest | 32 | 32 | 0% |
+
+Nx and scopetest agreed on which projects need tests: scopetest never selected
+a test in a project Nx left out, except on two Analog commits that changed
+the lockfile. There scopetest selects every test, including the template apps
+of `create-analog`, which Nx does not mark affected. The gain depends on project size. ngxtension already has one Nx
+project per utility, often with a single spec file, so Nx alone is exact.
+angular-eslint's rule tests each import most of the rule utilities, so most
+changes reach most tests.
+
+For Analog, the replay removed `@nx/vite` and `@nx/vitest` from `nx.json`,
+because their configs import Analog's own packages from build output. Those
+plugins only add targets, so the affected projects do not change.
+
+**Synthetic edits.** Each edit appends one export to a source file.
 
 | Workspace | Edits | Spec files run by `nx affected -t test` | With this plugin |
 |---|---|---|---|
