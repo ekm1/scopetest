@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use oxc_allocator::Allocator;
@@ -92,6 +92,9 @@ pub struct ParsedFile {
     pub exports: FileExports,
     pub warnings: Vec<String>,
     pub framework_assets: Vec<String>,
+    /// The parser stopped at a syntax error; `imports` were read by scanning
+    /// the source text instead (see [`scan_imports`]).
+    pub recovered: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1203,14 +1206,24 @@ pub fn parse_source_full(source: &str, path: &Path) -> Result<ParsedFile, ParseE
     let result = parser.parse();
 
     if result.fatal_error {
-        return Err(ParseError::SyntaxError(
-            result
-                .diagnostics
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ));
+        let message = result
+            .diagnostics
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Keep the file's dependencies when the syntax error is somewhere else,
+        // for example `->` in JSX text, which esbuild accepts.
+        let imports = scan_imports(effective_source);
+        if imports.is_empty() {
+            return Err(ParseError::SyntaxError(message));
+        }
+        return Ok(ParsedFile {
+            imports,
+            warnings: vec![message],
+            recovered: true,
+            ..ParsedFile::default()
+        });
     }
 
     let mut warnings: Vec<String> = result.diagnostics.iter().map(|e| e.to_string()).collect();
@@ -1235,7 +1248,106 @@ pub fn parse_source_full(source: &str, path: &Path) -> Result<ParsedFile, ParseE
         exports: extractor.exports,
         warnings,
         framework_assets: extractor.framework_assets,
+        recovered: false,
     })
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+/// Whether `word` starts at `at` as a whole word, not after `.` (a member).
+fn word_at(bytes: &[u8], at: usize, word: &[u8]) -> bool {
+    bytes[at..].starts_with(word)
+        && (at == 0 || !(is_ident_byte(bytes[at - 1]) || bytes[at - 1] == b'.'))
+        && bytes
+            .get(at + word.len())
+            .is_none_or(|&b| !is_ident_byte(b))
+}
+
+fn skip_ws(bytes: &[u8], mut at: usize) -> usize {
+    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    at
+}
+
+/// A one-line quoted string literal at `at`: its contents and the index after it.
+fn quoted_at(bytes: &[u8], at: usize) -> Option<(String, usize)> {
+    let quote = *bytes.get(at)?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let end = at
+        + 1
+        + bytes[at + 1..]
+            .iter()
+            .position(|&b| b == quote || b == b'\n')?;
+    if bytes[end] != quote || end == at + 1 {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes[at + 1..end]).ok()?;
+    Some((text.to_string(), end + 1))
+}
+
+/// Read import specifiers from source text the parser rejected: `... from 'x'`,
+/// `import 'x'`, `import('x')` and `require('x')`. It does not skip comments or
+/// strings, so it can find extra specifiers but rarely misses one; an extra edge
+/// only makes more tests run.
+pub fn scan_imports(source: &str) -> Vec<ImportInfo> {
+    let bytes = source.as_bytes();
+    let mut imports: Vec<ImportInfo> = Vec::new();
+    let mut seen: HashSet<(String, ImportType)> = HashSet::new();
+    let mut push = |specifier: String, import_type: ImportType, start: usize, end: usize| {
+        let key = (specifier.clone(), import_type);
+        if seen.insert(key) {
+            imports.push(ImportInfo {
+                source: specifier,
+                import_type,
+                named_imports: Vec::new(),
+                type_only_named_imports: Vec::new(),
+                is_namespace: true,
+                has_default: false,
+                is_type_only: false,
+                span: (start as u32, end as u32),
+            });
+        }
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        if word_at(bytes, i, b"from") {
+            if let Some((spec, end)) = quoted_at(bytes, skip_ws(bytes, i + 4)) {
+                push(spec, ImportType::StaticImport, i, end);
+                i = end;
+                continue;
+            }
+        } else if word_at(bytes, i, b"import") {
+            let after = skip_ws(bytes, i + 6);
+            if let Some((spec, end)) = quoted_at(bytes, after) {
+                push(spec, ImportType::StaticImport, i, end);
+                i = end;
+                continue;
+            }
+            if bytes.get(after) == Some(&b'(')
+                && let Some((spec, end)) = quoted_at(bytes, skip_ws(bytes, after + 1))
+            {
+                push(spec, ImportType::DynamicImport, i, end);
+                i = end;
+                continue;
+            }
+        } else if word_at(bytes, i, b"require") {
+            let after = skip_ws(bytes, i + 7);
+            if bytes.get(after) == Some(&b'(')
+                && let Some((spec, end)) = quoted_at(bytes, skip_ws(bytes, after + 1))
+            {
+                push(spec, ImportType::Require, i, end);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    imports
 }
 
 #[cfg(test)]
@@ -1249,6 +1361,49 @@ mod tests {
 
     fn parse_ts_full(source: &str) -> ParsedFile {
         parse_source_full(source, &PathBuf::from("test.ts")).unwrap()
+    }
+
+    #[test]
+    fn test_fatal_syntax_error_keeps_imports_by_scanning() {
+        // `->` in JSX text: esbuild accepts it, oxc stops.
+        let source = "import { Link } from '@redwoodjs/router'\nimport {\n  a,\n  b,\n} from \"./ab\"\nimport './styles.css'\nexport { c } from './c'\nconst L = lazy(() => import('./Lazy'))\nconst d = require('./d')\nconst x = Array.from('nope')\nconst View = () => <a>-> Log out</a>\n";
+        let parsed = parse_source_full(source, &PathBuf::from("View.tsx")).unwrap();
+        assert!(parsed.recovered);
+        assert!(!parsed.warnings.is_empty());
+        let found: Vec<(&str, &ImportType)> = parsed
+            .imports
+            .iter()
+            .map(|i| (i.source.as_str(), &i.import_type))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("@redwoodjs/router", &ImportType::StaticImport),
+                ("./ab", &ImportType::StaticImport),
+                ("./styles.css", &ImportType::StaticImport),
+                ("./c", &ImportType::StaticImport),
+                ("./Lazy", &ImportType::DynamicImport),
+                ("./d", &ImportType::Require),
+            ]
+        );
+        assert!(parsed.imports.iter().all(|i| i.is_namespace));
+    }
+
+    #[test]
+    fn test_fatal_syntax_error_without_imports_is_still_an_error() {
+        assert!(parse_source_full("const = = ;", &PathBuf::from("bad.ts")).is_err());
+        assert!(!parse_ts_full("import { a } from './a';").recovered);
+    }
+
+    #[test]
+    fn test_scan_imports_ignores_members_and_partial_words() {
+        let found: Vec<String> = scan_imports(
+            "x.require('a'); myimport('b'); fromage 'c'; reimport 'd'; import(  \"./e\"  )",
+        )
+        .into_iter()
+        .map(|i| i.source)
+        .collect();
+        assert_eq!(found, vec!["./e".to_string()]);
     }
 
     #[test]

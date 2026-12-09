@@ -79,6 +79,26 @@ fn parse_failure_warning(mut failures: Vec<(PathBuf, String, bool)>) -> Vec<Stri
     lines
 }
 
+/// One warning line for files with a syntax error whose imports were read by
+/// scanning the source instead.
+fn recovered_warning(mut recovered: Vec<PathBuf>) -> Option<String> {
+    recovered.sort();
+    let first = recovered.first()?;
+    let others = recovered.len() - 1;
+    Some(if others == 0 {
+        format!(
+            "Warning: {} has a syntax error; its imports were read by scanning the source.",
+            first.display()
+        )
+    } else {
+        format!(
+            "Warning: {} and {} more files have syntax errors; their imports were read by scanning the source.",
+            first.display(),
+            others
+        )
+    })
+}
+
 pub struct GraphBuilder {
     root: PathBuf,
     config: Config,
@@ -839,6 +859,14 @@ impl GraphBuilder {
         for line in parse_failure_warning(failures) {
             eprintln!("{line}");
         }
+        let recovered: Vec<PathBuf> = entries
+            .iter()
+            .filter(|e| e.parsed.recovered)
+            .map(|e| e.rel_path.clone())
+            .collect();
+        if let Some(line) = recovered_warning(recovered) {
+            eprintln!("{line}");
+        }
         entries
     }
 
@@ -1321,11 +1349,8 @@ export const app = (p: Props) => [React, p, ghost];
         fs::create_dir_all(&src).unwrap();
 
         fs::write(src.join("a.ts"), "export const a = 1;").unwrap();
-        fs::write(
-            src.join("a.spec.ts"),
-            "import { a } from './a';\nconst y = <<a>>;",
-        )
-        .unwrap();
+        // No import the scanner could recover either: imports are unknown.
+        fs::write(src.join("a.spec.ts"), "const y = <<a>>;").unwrap();
         bump_mtime(&src.join("a.spec.ts"), 1_700_000_000, 100_000_000);
 
         let builder = GraphBuilder::new(temp.path().to_path_buf(), Config::default());
@@ -1345,6 +1370,35 @@ export const app = (p: Props) => [React, p, ghost];
         builder.update_incremental(&mut graph).unwrap();
         assert!(!graph.is_unparsed(Path::new("src/a.spec.ts")));
         assert!(graph.edge_count() > 0);
+    }
+
+    #[test]
+    fn test_recovered_warning() {
+        assert_eq!(recovered_warning(Vec::new()), None);
+        assert_eq!(
+            recovered_warning(vec![PathBuf::from("b.tsx"), PathBuf::from("a.tsx")]).unwrap(),
+            "Warning: a.tsx and 1 more files have syntax errors; their imports were read by scanning the source."
+        );
+    }
+
+    #[test]
+    fn test_syntax_error_file_keeps_its_import_edges() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.ts"), "export const a = 1;").unwrap();
+        fs::write(
+            src.join("View.spec.tsx"),
+            "import { a } from './a';\nconst V = () => <p>-> {a}</p>;",
+        )
+        .unwrap();
+
+        let builder = GraphBuilder::new(temp.path().to_path_buf(), Config::default());
+        let graph = builder.build().unwrap();
+        assert!(!graph.is_unparsed(Path::new("src/View.spec.tsx")));
+        let spec = graph.get_file_id(Path::new("src/View.spec.tsx")).unwrap();
+        let a = graph.get_file_id(Path::new("src/a.ts")).unwrap();
+        assert!(graph.get_dependencies(spec).contains(&a));
     }
 
     #[test]
@@ -1636,6 +1690,7 @@ export const app = (p: Props) => [React, p, ghost];
                 exports: FileExports::default(),
                 warnings: Vec::new(),
                 framework_assets: Vec::new(),
+                recovered: false,
             })
         }
 
