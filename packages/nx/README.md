@@ -158,17 +158,24 @@ extra dependencies add.
 | Twenty (`twentyhq/twenty`) | Jest, Vitest | 63540 | 5675 | 91% |
 | Analog (`analogjs/analog`) | Vitest | 6432 | 960 | 85% |
 | Storybook (`storybookjs/storybook`) | Vitest | 27414 | 6907 | 75% |
-| Novu (`novuhq/novu`) | Vitest, Jest | 2746 | 797 | 71% |
+| Novu (`novuhq/novu`) | Vitest, Jest | 2798 | 807 | 71% |
 | Taiga UI (`taiga-family/taiga-ui`) | Jest | 5656 | 1844 | 67% |
 | Bitwarden (`bitwarden/clients`) | Jest | 26188 | 10867 | 59% |
 | TanStack Query (`TanStack/query`) | Vitest | 6215 | 2682 | 57% |
+| typescript-eslint (`typescript-eslint/typescript-eslint`) | Vitest | 7317 | 4446 | 39% |
+| Nx (`nrwl/nx`) | Jest, Vitest | 38257 | 26261 | 31% |
 | angular-eslint (`angular-eslint/angular-eslint`) | Vitest | 1240 | 1063 | 14% |
+| Nx Console (`nrwl/nx-console`) | Jest | 1040 | 896 | 14% |
+| Lerna (`lerna/lerna`) | Vitest | 6238 | 6007 | 4% |
+| Redwood (`redwoodjs/redwood`) | Jest, Vitest | 2883 | 2876 | 0% |
 | ngxtension (`ngxtension/ngxtension-platform`) | Jest | 32 | 32 | 0% |
 
-The gain depends on project size. ngxtension already has one Nx project per
-utility, often with a single spec file, so Nx alone is exact. angular-eslint's
-rule tests each import most of the rule utilities, so most changes reach most
-tests.
+The gain depends on project size and on what the commits change. ngxtension
+already has one Nx project per utility, often with a single spec file, so Nx
+alone is exact. angular-eslint's rule tests each import most of the rule
+utilities, so most changes reach most tests. Most of Lerna's and Redwood's
+recent commits are dependency bumps: a lockfile change makes scopetest run
+every test, and Nx marks every project affected, so neither narrows anything.
 
 Where scopetest selected a test in a project Nx left out, the plugin's extra
 dependencies brought that project in:
@@ -179,20 +186,32 @@ dependencies brought that project in:
   `code/core` did not test them.
 - Taiga UI, 1 commit: a `cdk` spec imports a `core` component, an edge Nx's
   graph does not have.
+- typescript-eslint, 4 commits: `ast-spec`'s fixture test imports
+  `typescript-estree`'s parser through a test utility.
+- Nx, 11 commits: tests in `devkit`, `workspace-plugin` and other projects
+  reach changed `nx` sources through imports Nx's graph leaves out. Five
+  `eslint-rules` tests on two of those commits are the lockfile case below.
 
-On two Novu commits that changed only the lockfile, scopetest selects every
-test and Nx marks no project affected. The plugin follows Nx there and runs
-nothing.
+When a commit changes the lockfile, scopetest selects every test, while Nx
+marks only the projects that use the changed packages (none, on two Novu
+commits; most, on two Nx commits). The plugin follows Nx there.
 
 Tests outside any Nx project are out of reach for any Nx plugin: Bitwarden runs
 most of `bitwarden_license/*` through the root Jest `projects` list, and Twenty's
 example apps are not workspace packages. Novu's API and worker use Mocha, and
 Taiga UI's `demo-playwright` uses Playwright; the plugin handles Jest and
-Vitest only.
+Vitest only. Nx Console's VS Code e2e suite also uses Playwright.
 
 For Analog, the replay removed `@nx/vite` and `@nx/vitest` from `nx.json`,
-because their configs import Analog's own packages from build output. Those
-plugins only add targets, so the affected projects do not change.
+because their configs import Analog's own packages from build output; for Nx,
+it removed `@nx/dotnet`, which needs the .NET CLI. Those plugins only add
+targets or .NET projects, so the affected JavaScript projects do not change.
+
+With the plugin enabled, each workspace's Nx graph kept the same projects and
+every dependency, gained only the plugin's extra edges, and every inferred
+target pointed at an existing config. The runtime input that keys Nx's cache
+took 0.2 to 6 seconds for a workspace's first task and 0.1 to 0.4 seconds for
+each one after.
 
 **Synthetic edits.** Each edit appends one export to a source file.
 

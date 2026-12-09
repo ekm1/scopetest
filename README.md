@@ -482,7 +482,7 @@ For Nx workspaces, `@scopetest/nx` adds a `test-affected` target to every Jest o
 nx affected -t test-affected
 ```
 
-Replaying the last 30 commits of ten Nx workspaces, it ran 94% fewer spec files than `nx affected -t test` on spartan, 91% fewer on Twenty, 75% fewer on Storybook and 59% fewer on Bitwarden. Its extra dependencies also caught tests Nx's graph missed in Storybook and Taiga UI. See [`packages/nx/README.md`](packages/nx/README.md) for options, caching, and limits.
+Replaying the last 30 commits of fifteen Nx workspaces, it ran 94% fewer spec files than `nx affected -t test` on spartan, 91% fewer on Twenty, 75% fewer on Storybook, 59% fewer on Bitwarden and 31% fewer on Nx itself. Its extra dependencies also caught tests Nx's graph missed in Storybook, Taiga UI, typescript-eslint and Nx. See [`packages/nx/README.md`](packages/nx/README.md) for options, caching, and limits.
 
 ## Programmatic Node.js API (`@scopetest/core`)
 
