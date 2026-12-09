@@ -6,7 +6,7 @@
 //   createVitest -> standalone() -> getRelevantTestSpecifications()
 //   -> runTestSpecifications(kept)
 //
-// argv: <projectRoot> <configFile or ""> <filterFile or ""> <json extra options>
+// argv: <projectRoot> <configFile or ""> <filterFile or ""> <json extra options> <json path filters>
 
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
@@ -16,7 +16,7 @@ import { pathToFileURL } from 'node:url';
 const require = createRequire(import.meta.url);
 const { readFilterFile } = require('../select.js');
 
-const [projectRoot, configFile, filterFile, extraJson] = process.argv.slice(2);
+const [projectRoot, configFile, filterFile, extraJson, filtersJson] = process.argv.slice(2);
 
 function vitestNodeEntry(fromDir) {
   const req = createRequire(path.join(fromDir, 'noop.js'));
@@ -59,7 +59,8 @@ async function main() {
   let failed = false;
   try {
     await vitest.standalone();
-    const specs = await vitest.getRelevantTestSpecifications();
+    // Path filters from the project's test script, as `vitest run <filter>` takes them.
+    const specs = await vitest.getRelevantTestSpecifications(filtersJson ? JSON.parse(filtersJson) : []);
     const keep = filterFile ? readFilterFile(filterFile).keep : () => true;
     const kept = specs.filter((spec) => keep(spec.moduleId));
     const files = (list) => new Set(list.map((s) => s.moduleId)).size;

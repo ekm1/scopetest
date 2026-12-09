@@ -17,6 +17,11 @@ export interface ScopetestNxPluginOptions {
    * such as `"jestConfig": "package.json"`. Default: true.
    */
   fromTargets?: boolean;
+  /**
+   * Give workspace packages without a config file a target when their
+   * package.json `test` script is a plain `vitest` or `jest` command. Default: true.
+   */
+  fromScripts?: boolean;
   /** dependsOn for the inferred target, e.g. ["build"]. */
   dependsOn?: Array<string | Record<string, unknown>>;
 }

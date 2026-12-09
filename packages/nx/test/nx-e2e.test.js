@@ -231,3 +231,37 @@ test('nx: projects sharing the root package.json jest config through @nx/jest:je
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('nx: a package whose test script is `vitest run src` with no config file', { skip, timeout: 300000 }, () => {
+  const root = makeWorkspace();
+  try {
+    const dir = path.join(root, 'ran');
+    const markerTest = (name, rel) =>
+      "import { test, expect } from 'vitest';\nimport fs from 'node:fs';\n" +
+      `import { v } from '${rel}';\n` +
+      `test('${name}', () => { fs.mkdirSync(${JSON.stringify(dir)}, { recursive: true }); fs.writeFileSync(${JSON.stringify(path.join(dir, name))}, ''); expect(v).toBe(1); });\n`;
+    const files = {
+      'libs/d/project.json': JSON.stringify({ name: 'd' }),
+      'libs/d/package.json': JSON.stringify({ name: 'd', type: 'module', scripts: { test: 'vitest run src' } }),
+      'libs/d/src/v.js': 'export const v = 1;\n',
+      'libs/d/src/v.test.js': markerTest('d-src', './v.js'),
+      // Outside the script's filter: the plain script never runs it.
+      'libs/d/other/v.test.js': markerTest('d-other', '../src/v.js'),
+    };
+    for (const [rel, content] of Object.entries(files)) write(root, rel, content);
+    git(root, 'add', '.');
+    git(root, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'd');
+    git(root, 'branch', '-f', 'main', 'HEAD');
+
+    const d = JSON.parse(nx(root, 'show', 'project', 'd', '--json').out.trim().split('\n').find((l) => l.startsWith('{')));
+    assert.deepEqual(d.targets['test-affected'].options, { runner: 'vitest', filters: ['src'] });
+
+    fs.appendFileSync(path.join(root, 'libs/d/src/v.js'), '// edit\n');
+    const r = nx(root, 'run', 'd:test-affected', '--outputStyle=static');
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(ran(root), ['d-src'], r.out);
+    assert.match(r.out, /scopetest: running 1 of 1 test files/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

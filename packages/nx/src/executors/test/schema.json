@@ -7,7 +7,10 @@
   "properties": {
     "runner": {
       "type": "string",
-      "enum": ["jest", "vitest"],
+      "enum": [
+        "jest",
+        "vitest"
+      ],
       "description": "Test runner used by this project."
     },
     "config": {
@@ -20,13 +23,24 @@
     },
     "args": {
       "type": "array",
-      "items": { "type": "string" },
+      "items": {
+        "type": "string"
+      },
       "description": "Extra Jest CLI arguments, for example [\"--ci\", \"--coverage\"]."
     },
     "vitestOptions": {
       "type": "object",
       "description": "Extra Vitest options passed to createVitest, for example { \"coverage\": { \"enabled\": true } }."
+    },
+    "filters": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Path filters passed to the runner, as in `vitest run <filter>` or `jest <pattern>`."
     }
   },
-  "required": ["runner"]
+  "required": [
+    "runner"
+  ]
 }

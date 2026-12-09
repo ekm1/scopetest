@@ -14,7 +14,7 @@ const CONFIG_NAMES = ['jest', 'vitest', 'vite'].flatMap((tool) =>
   ['js', 'cjs', 'mjs', 'ts', 'cts', 'mts'].map((ext) => `${tool}.config.${ext}`),
 );
 // Flat alternation: Nx's glob matcher does not take nested braces everywhere.
-const CONFIG_GLOB = `**/{${['project.json', ...CONFIG_NAMES].join(',')}}`;
+const CONFIG_GLOB = `**/{${['project.json', 'package.json', ...CONFIG_NAMES].join(',')}}`;
 
 const JEST_EXECUTORS = new Set(['@nx/jest:jest', '@nrwl/jest:jest']);
 const VITEST_EXECUTORS = new Set(['@nx/vite:test', '@nrwl/vite:test', '@nx/vitest:test']);
@@ -168,12 +168,62 @@ function configFromTargets(workspaceRoot, projectJsonFile, nxJson) {
   return null;
 }
 
-function buildTarget(runner, configFile, projectRoot, options, context, deps) {
+// Flags of `vitest`/`jest` that take no value and do not change which files
+// are test files. A script with any other flag is left alone.
+const NEUTRAL_FLAGS = new Set([
+  '--run', '--passWithNoTests', '--coverage', '--silent', '--ci', '--globals', '--no-watch',
+  '--watch=false', '--reporter=verbose', '--reporter=default', '--reporter=dot', '--verbose',
+  '--detectOpenHandles', '--forceExit', '--runInBand', '-i', '--no-cache', '--typecheck=false',
+  '--allowOnly',
+]);
+const RUNNER_PREFIXES = [['yarn', 'exec'], ['pnpm', 'exec'], ['npm', 'exec'], ['yarn'], ['pnpm'], ['npx'], ['bunx']];
+
+/**
+ * Read a package.json `test` script that is a single plain `vitest` or `jest`
+ * command: optional `--config`, neutral flags and path filters. Anything else
+ * (env prefixes, chained commands, other flags or subcommands) returns null, so
+ * the target never runs a different set of tests than the script would.
+ */
+function parseTestScript(script) {
+  if (typeof script !== 'string' || /[;&|`$<>()'"\\=]/.test(script.replace(/--[\w-]+=[\w./-]+/g, ''))) return null;
+  let tokens = script.trim().split(/\s+/);
+  for (const prefix of RUNNER_PREFIXES) {
+    if (prefix.every((word, i) => tokens[i] === word)) {
+      tokens = tokens.slice(prefix.length);
+      break;
+    }
+  }
+  const tool = tokens.shift();
+  if (tool !== 'vitest' && tool !== 'jest') return null;
+  if (tool === 'vitest' && tokens[0] === 'run') tokens.shift();
+  let config;
+  const filters = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (token === '--config' || token === '-c') {
+      config = tokens[++i];
+      if (!config) return null;
+    } else if (token.startsWith('--config=')) {
+      config = token.slice('--config='.length);
+    } else if (token.startsWith('-')) {
+      if (!NEUTRAL_FLAGS.has(token)) return null;
+    } else if (tool === 'vitest' && filters.length === 0 && /^(watch|dev|bench|related|list|init)$/.test(token)) {
+      return null;
+    } else {
+      filters.push(token);
+    }
+  }
+  return { runner: tool, config, filters };
+}
+
+function buildTarget(runner, configFile, projectRoot, options, context, deps, filters = []) {
   const namedInputs = context.nxJsonConfiguration?.namedInputs || {};
   const inputs = 'production' in namedInputs ? ['default', '^production'] : ['default', '^default'];
-  const configRoot = path.dirname(configFile).split(path.sep).join('/');
-  // A config shared from a parent directory is not among this project's files.
-  if (configRoot !== projectRoot) inputs.push(`{workspaceRoot}/${configFile}`);
+  if (configFile) {
+    const configRoot = path.dirname(configFile).split(path.sep).join('/');
+    // A config shared from a parent directory is not among this project's files.
+    if (configRoot !== projectRoot) inputs.push(`{workspaceRoot}/${configFile}`);
+  }
   if (deps[runner]) inputs.push({ externalDependencies: [runner] });
   inputs.push(
     // What this project would run: different selections never share a cache entry.
@@ -183,7 +233,9 @@ function buildTarget(runner, configFile, projectRoot, options, context, deps) {
   );
   const target = {
     executor: '@scopetest/nx:test',
-    options: { runner, config: path.relative(projectRoot, configFile).split(path.sep).join('/') },
+    options: configFile
+      ? { runner, config: path.relative(projectRoot, configFile).split(path.sep).join('/') }
+      : { runner },
     cache: true,
     inputs,
     outputs: [],
@@ -192,6 +244,7 @@ function buildTarget(runner, configFile, projectRoot, options, context, deps) {
       description: `Run only the ${runner} tests this change reaches (scopetest)`,
     },
   };
+  if (filters.length) target.options.filters = filters;
   if (options.dependsOn) target.dependsOn = options.dependsOn;
   return target;
 }
@@ -202,8 +255,9 @@ async function createNodesInternal(configFiles, options = {}, context) {
   const byRoot = new Map();
   const isWorkspacePackage = workspacePackages(context.workspaceRoot);
   const projectJsons = configFiles.filter((f) => path.basename(f) === 'project.json');
+  const packageJsons = configFiles.filter((f) => path.basename(f) === 'package.json');
   for (const file of configFiles) {
-    if (path.basename(file) === 'project.json') continue;
+    if (path.basename(file) === 'project.json' || path.basename(file) === 'package.json') continue;
     const projectRoot = path.dirname(file).split(path.sep).join('/');
     if (projectRoot === '.' && !options.includeWorkspaceRoot) continue;
     if (!isProjectRoot(context.workspaceRoot, projectRoot, isWorkspacePackage)) continue;
@@ -224,18 +278,40 @@ async function createNodesInternal(configFiles, options = {}, context) {
     }
   }
 
+  // Workspace packages whose `test` script runs vitest or jest directly,
+  // without a config file next to them.
+  const fromScripts = new Map();
+  if (options.fromScripts !== false) {
+    for (const file of packageJsons) {
+      const root = path.posix.dirname(file.split(path.sep).join('/'));
+      if (root === '.' || byRoot.has(root) || fromTargets.has(root)) continue;
+      if (!isProjectRoot(context.workspaceRoot, root, isWorkspacePackage)) continue;
+      let pkg;
+      try {
+        pkg = JSON.parse(fs.readFileSync(path.join(context.workspaceRoot, file), 'utf8'));
+      } catch {
+        continue;
+      }
+      const parsed = parseTestScript(pkg.scripts?.test);
+      if (!parsed) continue;
+      const configFile = parsed.config ? path.posix.normalize(`${root}/${parsed.config}`) : null;
+      if (configFile && !fs.existsSync(path.join(context.workspaceRoot, configFile))) continue;
+      fromScripts.set(root, { ...parsed, configFile, file });
+    }
+  }
+
   const ownRoots = new Set(byRoot.keys());
   const results = [];
-  const entry = (root, runner, configFile) => ({
+  const entry = (root, runner, configFile, filters) => ({
     root,
-    targets: { [targetName]: buildTarget(runner, configFile, root, options, context, deps) },
+    targets: { [targetName]: buildTarget(runner, configFile, root, options, context, deps, filters) },
   });
   for (const [projectRoot, file] of byRoot) {
     const runner = runnerFor(file);
     const roots = [projectRoot];
     if (options.nestedProjects !== false && projectRoot !== '.') {
       roots.push(
-        ...nestedProjects(context.workspaceRoot, projectRoot, ownRoots).filter((r) => !fromTargets.has(r)),
+        ...nestedProjects(context.workspaceRoot, projectRoot, ownRoots).filter((r) => !fromTargets.has(r) && !fromScripts.has(r)),
       );
     }
     const projects = {};
@@ -244,6 +320,9 @@ async function createNodesInternal(configFiles, options = {}, context) {
   }
   for (const [root, found] of fromTargets) {
     results.push([found.file, { projects: { [root]: entry(root, found.runner, found.configFile) } }]);
+  }
+  for (const [root, found] of fromScripts) {
+    results.push([found.file, { projects: { [root]: entry(root, found.runner, found.configFile, found.filters) } }]);
   }
   return results;
 }
@@ -320,5 +399,5 @@ module.exports = {
   createNodes,
   createNodesV2: createNodes,
   createDependencies,
-  _internal: { buildTarget, configFromTargets, workspacePackages, nestedProjects, runnerFor, dependenciesFromGraph, ownerLookup, CONFIG_GLOB },
+  _internal: { buildTarget, configFromTargets, parseTestScript, workspacePackages, nestedProjects, runnerFor, dependenciesFromGraph, ownerLookup, CONFIG_GLOB },
 };

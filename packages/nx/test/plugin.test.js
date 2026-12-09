@@ -218,6 +218,68 @@ test('a package.json outside the package-manager workspaces is not a project', a
   assert.deepEqual(Object.keys(nodes), ['tools/t']);
 });
 
+test('parseTestScript accepts only plain vitest/jest commands', () => {
+  const { parseTestScript } = require('../src/plugin')._internal;
+  assert.deepEqual(parseTestScript('vitest run'), { runner: 'vitest', config: undefined, filters: [] });
+  assert.deepEqual(parseTestScript('yarn vitest run src'), { runner: 'vitest', config: undefined, filters: ['src'] });
+  assert.deepEqual(parseTestScript('pnpm exec jest -c jest.unit.js --ci test/a'), {
+    runner: 'jest',
+    config: 'jest.unit.js',
+    filters: ['test/a'],
+  });
+  assert.equal(parseTestScript('vitest run --config=vitest.unit.ts').config, 'vitest.unit.ts');
+  for (const script of [
+    'NODE_ENV=test vitest',
+    'cross-env A=1 jest',
+    'yarn build && vitest run',
+    'vitest --pool forks',
+    'vitest run --dir src',
+    'vitest watch',
+    'mocha src',
+    'npm run test:unit',
+    undefined,
+  ]) {
+    assert.equal(parseTestScript(script), null, String(script));
+  }
+});
+
+test('fromScripts: config-less workspace packages whose test script runs vitest or jest', async () => {
+  const ws = tempDir();
+  write(ws, 'package.json', JSON.stringify({ workspaces: ['packages/*'] }));
+  const pkg = (test) => JSON.stringify({ name: 'x', scripts: { test } });
+  const files = {
+    'packages/plain/package.json': pkg('vitest run'),
+    'packages/filtered/package.json': pkg('yarn vitest run src'),
+    'packages/jestcfg/package.json': pkg('jest --config jest.unit.js'),
+    'packages/jestcfg/jest.unit.js': 'module.exports = {};',
+    'packages/missingcfg/package.json': pkg('jest --config nope.js'),
+    'packages/env/package.json': pkg('NODE_ENV=test vitest'),
+    'packages/own/package.json': pkg('vitest run'),
+    'packages/own/vitest.config.ts': '',
+    'outside/x/package.json': pkg('vitest run'),
+  };
+  for (const [rel, content] of Object.entries(files)) write(ws, rel, content);
+  const all = Object.keys(files).filter((f) => /package\.json$|vitest\.config\./.test(f));
+  const run = (options) => createNodesFn(all, options, { workspaceRoot: ws, nxJsonConfiguration: {} });
+  const targets = {};
+  for (const [, r] of await run({})) {
+    for (const [root, p] of Object.entries(r.projects)) targets[root] = p.targets['test-affected'];
+  }
+  assert.deepEqual(Object.keys(targets).sort(), [
+    'packages/filtered',
+    'packages/jestcfg',
+    'packages/own',
+    'packages/plain',
+  ]);
+  assert.deepEqual(targets['packages/plain'].options, { runner: 'vitest' });
+  assert.deepEqual(targets['packages/filtered'].options, { runner: 'vitest', filters: ['src'] });
+  assert.deepEqual(targets['packages/jestcfg'].options, { runner: 'jest', config: 'jest.unit.js' });
+  assert.deepEqual(targets['packages/own'].options, { runner: 'vitest', config: 'vitest.config.ts' });
+
+  const off = (await run({ fromScripts: false })).flatMap(([, r]) => Object.keys(r.projects));
+  assert.deepEqual(off, ['packages/own']);
+});
+
 test('executor scope: excludes nested projects with a scopetest target; set for shared configs', () => {
   const { testScope } = require('../src/executors/test/executor');
   const st = { t: { executor: '@scopetest/nx:test' } };

@@ -12,7 +12,7 @@ function resolveFrom(request, dirs) {
  * Run Jest for one project with scopetest's selection applied through
  * Jest's documented `--filter` hook.
  */
-function runJest({ workspaceRoot, projectRoot, config, args = [], filterFile, selection }) {
+function runJest({ workspaceRoot, projectRoot, config, args = [], filters = [], filterFile, selection }) {
   const cwd = path.resolve(workspaceRoot, projectRoot);
   const dirs = [cwd, workspaceRoot];
   const jestBin = resolveFrom('jest/bin/jest', dirs);
@@ -23,7 +23,8 @@ function runJest({ workspaceRoot, projectRoot, config, args = [], filterFile, se
   if (needsFilter(selection)) {
     jestArgs.push(`--filter=${require.resolve('./jest-filter.js')}`);
   }
-  jestArgs.push(...args);
+  // Path filters from the project's test script, as Jest's own positional patterns.
+  jestArgs.push(...args, ...filters);
 
   return new Promise((resolve) => {
     const child = spawn(process.execPath, jestArgs, {

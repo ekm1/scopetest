@@ -55,7 +55,14 @@ module.exports = async function scopetestTestExecutor(options, context) {
 
   const filterFile = writeFilterFile(workspaceRoot, selection);
   try {
-    const common = { workspaceRoot, projectRoot, config: options.config, filterFile, selection };
+    const common = {
+      workspaceRoot,
+      projectRoot,
+      config: options.config,
+      filters: options.filters || [],
+      filterFile,
+      selection,
+    };
     let success;
     if (options.runner === 'jest') {
       success = await runJest({ ...common, args: options.args || [] });
