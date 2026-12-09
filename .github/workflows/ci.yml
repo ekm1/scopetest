@@ -98,6 +98,43 @@ jobs:
       - name: Check NAPI JS loader syntax
         run: node --check napi/index.js
 
+  nx-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-nx-plugin-cargo-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-nx-plugin-cargo-
+
+      # The end-to-end tests run the real scopetest binary under Nx.
+      - name: Build scopetest
+        run: cargo build --release --locked
+
+      - name: Install Jest, Vitest and Nx for the plugin tests
+        run: npm ci --prefix packages/nx/test/runner-env
+
+      - name: Test @scopetest/nx
+        working-directory: packages/nx
+        run: npm test
+
   build:
     needs: test
     strategy:

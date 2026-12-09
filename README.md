@@ -467,6 +467,21 @@ jobs:
 
 ---
 
+## Nx Plugin (`@scopetest/nx`)
+
+For Nx workspaces, `@scopetest/nx` adds a `test-affected` target to every Jest or Vitest project. It runs only the test files the change reaches, inside the projects `nx affected` selects, and adds project dependencies Nx's own analysis misses.
+
+```jsonc
+// nx.json
+{ "plugins": ["@scopetest/nx"] }
+```
+
+```bash
+nx affected -t test-affected
+```
+
+On NgRx, six sample edits went from 630 spec files under `nx affected -t test` to 167. See [`packages/nx/README.md`](packages/nx/README.md) for options, caching, and limits.
+
 ## Programmatic Node.js API (`@scopetest/core`)
 
 For custom test orchestrators, monorepo tooling, or IDE integrations, use the native NAPI bindings in `@scopetest/core`:

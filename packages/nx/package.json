@@ -1,0 +1,31 @@
+{
+  "name": "@scopetest/nx",
+  "version": "1.0.0-next.0",
+  "description": "Nx plugin: run only the Jest or Vitest tests your change actually reaches, using scopetest's file-level dependency graph.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ekm1/scopetest",
+    "directory": "packages/nx"
+  },
+  "keywords": ["nx", "nx-plugin", "testing", "affected", "jest", "vitest", "monorepo"],
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "executors": "./executors.json",
+  "bin": {
+    "scopetest-nx": "./bin/scopetest-nx.js"
+  },
+  "files": ["index.js", "index.d.ts", "plugin.js", "executors.json", "bin", "src", "README.md"],
+  "engines": {
+    "node": ">=18.18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "scopetest-cli": "1.0.0-next.0"
+  },
+  "peerDependencies": {
+    "nx": ">=20.0.0"
+  }
+}

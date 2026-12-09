@@ -1,0 +1,10 @@
+{
+  "name": "scopetest-nx-runner-env",
+  "private": true,
+  "description": "Real Jest, Vitest and Nx for @scopetest/nx tests. Install with: npm ci --prefix test/runner-env",
+  "devDependencies": {
+    "jest": "^30.3.0",
+    "vitest": "^4.1.8",
+    "nx": "^23.1.0"
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/schema",
+  "version": 2,
+  "title": "scopetest test executor",
+  "description": "Run only the tests of this project that the current change reaches.",
+  "type": "object",
+  "properties": {
+    "runner": {
+      "type": "string",
+      "enum": ["jest", "vitest"],
+      "description": "Test runner used by this project."
+    },
+    "config": {
+      "type": "string",
+      "description": "Runner config file, relative to the project root."
+    },
+    "base": {
+      "type": "string",
+      "description": "Git ref to compare against. Defaults to SCOPETEST_BASE, NX_BASE, GITHUB_BASE_REF, then nx.json defaultBase."
+    },
+    "args": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Extra Jest CLI arguments, for example [\"--ci\", \"--coverage\"]."
+    },
+    "vitestOptions": {
+      "type": "object",
+      "description": "Extra Vitest options passed to createVitest, for example { \"coverage\": { \"enabled\": true } }."
+    }
+  },
+  "required": ["runner"]
+}
