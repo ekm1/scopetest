@@ -155,18 +155,40 @@ extra dependencies add.
 | Workspace | Runner | Spec files run by `nx affected -t test` | With this plugin | Fewer |
 |---|---|---|---|---|
 | spartan (`spartan-ng/spartan`) | Vitest | 4513 | 268 | 94% |
-| Analog (`analogjs/analog`) | Vitest | 6324 | 952 | 85% |
+| Twenty (`twentyhq/twenty`) | Jest, Vitest | 63540 | 5675 | 91% |
+| Analog (`analogjs/analog`) | Vitest | 6432 | 960 | 85% |
+| Storybook (`storybookjs/storybook`) | Vitest | 27414 | 6907 | 75% |
+| Novu (`novuhq/novu`) | Vitest, Jest | 2746 | 797 | 71% |
+| Taiga UI (`taiga-family/taiga-ui`) | Jest | 5656 | 1844 | 67% |
+| Bitwarden (`bitwarden/clients`) | Jest | 26188 | 10867 | 59% |
 | TanStack Query (`TanStack/query`) | Vitest | 6215 | 2682 | 57% |
 | angular-eslint (`angular-eslint/angular-eslint`) | Vitest | 1240 | 1063 | 14% |
 | ngxtension (`ngxtension/ngxtension-platform`) | Jest | 32 | 32 | 0% |
 
-Nx and scopetest agreed on which projects need tests: scopetest never selected
-a test in a project Nx left out, except on two Analog commits that changed
-the lockfile. There scopetest selects every test, including the template apps
-of `create-analog`, which Nx does not mark affected. The gain depends on project size. ngxtension already has one Nx
-project per utility, often with a single spec file, so Nx alone is exact.
-angular-eslint's rule tests each import most of the rule utilities, so most
-changes reach most tests.
+The gain depends on project size. ngxtension already has one Nx project per
+utility, often with a single spec file, so Nx alone is exact. angular-eslint's
+rule tests each import most of the rule utilities, so most changes reach most
+tests.
+
+Where scopetest selected a test in a project Nx left out, the plugin's extra
+dependencies brought that project in:
+
+- Storybook, 6 commits: the portable-stories kitchen sinks import
+  `@storybook/react`, which resolves to the workspace's own renderer and core
+  sources. Nx's graph gives those projects no dependencies, so a change in
+  `code/core` did not test them.
+- Taiga UI, 1 commit: a `cdk` spec imports a `core` component, an edge Nx's
+  graph does not have.
+
+On two Novu commits that changed only the lockfile, scopetest selects every
+test and Nx marks no project affected. The plugin follows Nx there and runs
+nothing.
+
+Tests outside any Nx project are out of reach for any Nx plugin: Bitwarden runs
+most of `bitwarden_license/*` through the root Jest `projects` list, and Twenty's
+example apps are not workspace packages. Novu's API and worker use Mocha, and
+Taiga UI's `demo-playwright` uses Playwright; the plugin handles Jest and
+Vitest only.
 
 For Analog, the replay removed `@nx/vite` and `@nx/vitest` from `nx.json`,
 because their configs import Analog's own packages from build output. Those
