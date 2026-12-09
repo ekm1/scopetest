@@ -41,10 +41,52 @@ function configuresTests(workspaceRoot, configFile) {
   }
 }
 
-function isProjectRoot(workspaceRoot, projectRoot) {
+/**
+ * Package-manager workspace globs (package.json `workspaces`, pnpm-workspace.yaml),
+ * or null when the repository declares none.
+ */
+function workspacePackages(workspaceRoot) {
+  const patterns = [];
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(workspaceRoot, 'package.json'), 'utf8'));
+    const ws = Array.isArray(pkg.workspaces) ? pkg.workspaces : pkg.workspaces?.packages;
+    if (Array.isArray(ws)) patterns.push(...ws);
+  } catch {
+    // no package.json
+  }
+  try {
+    const yaml = fs.readFileSync(path.join(workspaceRoot, 'pnpm-workspace.yaml'), 'utf8');
+    let inPackages = false;
+    for (const line of yaml.split(/\r?\n/)) {
+      if (/^packages\s*:/.test(line)) inPackages = true;
+      else if (/^\S/.test(line)) inPackages = false;
+      else if (inPackages) {
+        const m = line.match(/^\s*-\s*['"]?([^'"#]+?)['"]?\s*(#.*)?$/);
+        if (m) patterns.push(m[1]);
+      }
+    }
+  } catch {
+    // not pnpm
+  }
+  if (!patterns.length) return null;
+  const { globToRegExp } = require('./select')._internal;
+  const clean = (p) => p.replace(/^\.\//, '').replace(/\/(package\.json)?$/, '');
+  const include = patterns.filter((p) => !p.startsWith('!')).map((p) => globToRegExp(clean(p)));
+  const exclude = patterns.filter((p) => p.startsWith('!')).map((p) => globToRegExp(clean(p.slice(1))));
+  return (dir) => include.some((re) => re.test(dir)) && !exclude.some((re) => re.test(dir));
+}
+
+/**
+ * A directory is a project when it has a project.json, or a package.json that
+ * Nx reads as a project: one inside the package-manager workspaces, when the
+ * repository declares any. Otherwise the plugin would add projects of its own.
+ */
+function isProjectRoot(workspaceRoot, projectRoot, isWorkspacePackage) {
   try {
     const siblings = fs.readdirSync(path.join(workspaceRoot, projectRoot));
-    return siblings.includes('project.json') || siblings.includes('package.json');
+    if (siblings.includes('project.json')) return true;
+    if (!siblings.includes('package.json')) return false;
+    return !isWorkspacePackage || isWorkspacePackage(projectRoot);
   } catch {
     return false;
   }
@@ -158,12 +200,13 @@ async function createNodesInternal(configFiles, options = {}, context) {
   const targetName = options.targetName || 'test-affected';
   const deps = rootDependencies(context.workspaceRoot);
   const byRoot = new Map();
+  const isWorkspacePackage = workspacePackages(context.workspaceRoot);
   const projectJsons = configFiles.filter((f) => path.basename(f) === 'project.json');
   for (const file of configFiles) {
     if (path.basename(file) === 'project.json') continue;
     const projectRoot = path.dirname(file).split(path.sep).join('/');
     if (projectRoot === '.' && !options.includeWorkspaceRoot) continue;
-    if (!isProjectRoot(context.workspaceRoot, projectRoot)) continue;
+    if (!isProjectRoot(context.workspaceRoot, projectRoot, isWorkspacePackage)) continue;
     if (!configuresTests(context.workspaceRoot, file)) continue;
     const existing = byRoot.get(projectRoot);
     if (!existing || priority(file) > priority(existing)) byRoot.set(projectRoot, file);
@@ -277,5 +320,5 @@ module.exports = {
   createNodes,
   createNodesV2: createNodes,
   createDependencies,
-  _internal: { buildTarget, configFromTargets, nestedProjects, runnerFor, dependenciesFromGraph, ownerLookup, CONFIG_GLOB },
+  _internal: { buildTarget, configFromTargets, workspacePackages, nestedProjects, runnerFor, dependenciesFromGraph, ownerLookup, CONFIG_GLOB },
 };

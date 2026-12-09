@@ -188,6 +188,36 @@ test('fromTargets: a project whose test target names a config elsewhere gets a t
   assert.deepEqual(off, ['libs/own']);
 });
 
+test('a package.json outside the package-manager workspaces is not a project', async () => {
+  for (const [manifest, extra] of [
+    [{ workspaces: ['packages/*', '!packages/skip'] }, {}],
+    [{ workspaces: { packages: ['packages/*', '!packages/skip'] } }, {}],
+    [{}, { 'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n  - \"!packages/skip\" # no\ncatalog:\n  x: 1\n" }],
+  ]) {
+    const ws = tempDir();
+    write(ws, 'package.json', JSON.stringify(manifest));
+    const files = {
+      ...extra,
+      'packages/a/package.json': '{}',
+      'packages/a/vitest.config.ts': '',
+      'packages/skip/package.json': '{}',
+      'packages/skip/vitest.config.ts': '',
+      'apps/examples/x/package.json': '{}',
+      'apps/examples/x/vitest.config.ts': '',
+      'apps/withproject/project.json': '{}',
+      'apps/withproject/vitest.config.ts': '',
+    };
+    for (const [rel, content] of Object.entries(files)) write(ws, rel, content);
+    const configs = Object.keys(files).filter((f) => f.endsWith('vitest.config.ts'));
+    const results = await createNodesFn(configs, {}, { workspaceRoot: ws, nxJsonConfiguration: {} });
+    const roots = results.flatMap(([, r]) => Object.keys(r.projects)).sort();
+    assert.deepEqual(roots, ['apps/withproject', 'packages/a'], JSON.stringify(manifest));
+  }
+  // No workspaces declared: any package.json counts, as before.
+  const nodes = await nodesFor({ 'tools/t/package.json': '{}', 'tools/t/vitest.config.ts': '' });
+  assert.deepEqual(Object.keys(nodes), ['tools/t']);
+});
+
 test('executor scope: excludes nested projects with a scopetest target; set for shared configs', () => {
   const { testScope } = require('../src/executors/test/executor');
   const st = { t: { executor: '@scopetest/nx:test' } };
