@@ -2061,6 +2061,29 @@ fn run_why(args: &WhyArgs) -> Result<ExitCode> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        WhyResult::Unparsed => {
+            match output_format {
+                WhyFormat::Json => {
+                    let json = WhyJsonOutput {
+                        test: evaluated.test_display,
+                        in_graph: true,
+                        affected: true,
+                        paths: Vec::new(),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                }
+                WhyFormat::Mermaid => {
+                    print!("{}", analytics::export_why_mermaid(&[]));
+                }
+                WhyFormat::Text => {
+                    println!(
+                        "Test '{}' IS affected by changes.\n\nscopetest could not parse this test file, so its imports are unknown and it runs on every change.",
+                        evaluated.test_display
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         WhyResult::Affected(paths) => {
             match output_format {
                 WhyFormat::Json => {

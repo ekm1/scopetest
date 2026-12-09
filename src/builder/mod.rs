@@ -36,6 +36,47 @@ struct ParsedEntry {
     node: FileNode,
     parsed: ParsedFile,
     is_supported: bool,
+    parse_error: Option<String>,
+}
+
+/// Files listed one by one in the parse-failure warning; the rest are counted.
+const PARSE_FAILURES_LISTED: usize = 3;
+
+/// Warning lines for files the parser rejected: a few by name, then a count,
+/// instead of one line per file (fixture folders can hold hundreds).
+/// Each failure is (path, error, is_test).
+fn parse_failure_warning(mut failures: Vec<(PathBuf, String, bool)>) -> Vec<String> {
+    if failures.is_empty() {
+        return Vec::new();
+    }
+    failures.sort();
+    let total = failures.len();
+    let mut lines: Vec<String> = failures
+        .iter()
+        .take(PARSE_FAILURES_LISTED)
+        .map(|(path, err, _)| format!("Warning: Failed to parse {}: {}", path.display(), err))
+        .collect();
+    if total > PARSE_FAILURES_LISTED {
+        lines.push(format!(
+            "Warning: {} more files failed to parse ({} in all).",
+            total - PARSE_FAILURES_LISTED,
+            total
+        ));
+    }
+    let tests = failures.iter().filter(|(_, _, is_test)| *is_test).count();
+    if tests > 0 {
+        lines.push(format!(
+            "Warning: {tests} of them {}; {} on every change, since {} imports are unknown.",
+            if tests == 1 {
+                "is a test file"
+            } else {
+                "are test files"
+            },
+            if tests == 1 { "it runs" } else { "they run" },
+            if tests == 1 { "its" } else { "their" },
+        ));
+    }
+    lines
 }
 
 pub struct GraphBuilder {
@@ -186,6 +227,7 @@ impl GraphBuilder {
 
         for entry in parsed_entries {
             graph.add_file_node(entry.node);
+            graph.set_unparsed(&entry.rel_path, entry.parse_error.is_some());
             if entry.is_supported {
                 if !entry.parsed.framework_assets.is_empty() {
                     angular_assets.insert(entry.rel_path.clone(), entry.parsed.framework_assets);
@@ -544,6 +586,7 @@ impl GraphBuilder {
             } else {
                 graph.add_file_node(entry.node);
             }
+            graph.set_unparsed(&entry.rel_path, entry.parse_error.is_some());
 
             if entry.is_supported {
                 if !entry.parsed.framework_assets.is_empty() {
@@ -723,7 +766,7 @@ impl GraphBuilder {
     }
 
     fn read_and_parse_files(&self, rel_files: &[PathBuf]) -> Vec<ParsedEntry> {
-        rel_files
+        let entries: Vec<ParsedEntry> = rel_files
             .par_iter()
             .filter_map(|rel_path| {
                 let norm_rel = DependencyGraph::normalize_rel_path(rel_path);
@@ -744,7 +787,7 @@ impl GraphBuilder {
 
                 let is_supported = self.registry.is_supported(&norm_rel)
                     || self.config.is_supported_extension(&norm_rel);
-                let (is_test, kind, parsed) = if is_supported {
+                let (is_test, kind, parsed, parse_error) = if is_supported {
                     let is_test = self.config.is_test_file(&norm_rel);
                     let kind = if is_test {
                         NodeKind::Test
@@ -752,20 +795,17 @@ impl GraphBuilder {
                         NodeKind::Source
                     };
                     let text = String::from_utf8_lossy(&bytes);
-                    let parsed = match self
+                    let (parsed, error) = match self
                         .registry
                         .parse_file(&norm_rel, &text)
                         .unwrap_or_else(|| parser::parse_source_full(&text, &abs_path))
                     {
-                        Ok(p) => p,
-                        Err(e) => {
-                            eprintln!("Warning: Failed to parse {}: {}", norm_rel.display(), e);
-                            ParsedFile::default()
-                        }
+                        Ok(p) => (p, None),
+                        Err(e) => (ParsedFile::default(), Some(e.to_string())),
                     };
-                    (is_test, kind, parsed)
+                    (is_test, kind, parsed, error)
                 } else {
-                    (false, NodeKind::Asset, ParsedFile::default())
+                    (false, NodeKind::Asset, ParsedFile::default(), None)
                 };
 
                 let node = FileNode::with_metadata(
@@ -783,9 +823,23 @@ impl GraphBuilder {
                     node,
                     parsed,
                     is_supported,
+                    parse_error,
                 })
             })
-            .collect()
+            .collect();
+
+        let failures: Vec<(PathBuf, String, bool)> = entries
+            .iter()
+            .filter_map(|e| {
+                e.parse_error
+                    .clone()
+                    .map(|err| (e.rel_path.clone(), err, e.node.is_test))
+            })
+            .collect();
+        for line in parse_failure_warning(failures) {
+            eprintln!("{line}");
+        }
+        entries
     }
 
     fn resolve_imports_parallel(
@@ -1257,6 +1311,65 @@ export const app = (p: Props) => [React, p, ghost];
         assert!(
             graph.edge_count() > 0,
             "should have new dependency edge after modification"
+        );
+    }
+
+    #[test]
+    fn test_unparsed_test_is_recorded_kept_in_cache_and_cleared_when_fixed() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(src.join("a.ts"), "export const a = 1;").unwrap();
+        fs::write(
+            src.join("a.spec.ts"),
+            "import { a } from './a';\nconst y = <<a>>;",
+        )
+        .unwrap();
+        bump_mtime(&src.join("a.spec.ts"), 1_700_000_000, 100_000_000);
+
+        let builder = GraphBuilder::new(temp.path().to_path_buf(), Config::default());
+        let mut graph = builder.build().unwrap();
+        assert!(graph.is_unparsed(Path::new("src/a.spec.ts")));
+        assert!(!graph.is_unparsed(Path::new("src/a.ts")));
+
+        let restored = DependencyGraph::deserialize(graph.serialize()).unwrap();
+        assert!(restored.is_unparsed(Path::new("src/a.spec.ts")));
+
+        fs::write(
+            src.join("a.spec.ts"),
+            "import { a } from './a';\nconst y = a;",
+        )
+        .unwrap();
+        bump_mtime(&src.join("a.spec.ts"), 1_700_000_000, 200_000_000);
+        builder.update_incremental(&mut graph).unwrap();
+        assert!(!graph.is_unparsed(Path::new("src/a.spec.ts")));
+        assert!(graph.edge_count() > 0);
+    }
+
+    #[test]
+    fn test_parse_failure_warning_lists_a_few_and_counts_the_rest() {
+        assert!(parse_failure_warning(Vec::new()).is_empty());
+
+        let one = parse_failure_warning(vec![(PathBuf::from("a.spec.ts"), "bad".into(), true)]);
+        assert_eq!(
+            one,
+            vec![
+                "Warning: Failed to parse a.spec.ts: bad".to_string(),
+                "Warning: 1 of them is a test file; it runs on every change, since its imports are unknown."
+                    .to_string(),
+            ]
+        );
+
+        let many: Vec<(PathBuf, String, bool)> = (0..10)
+            .map(|i| (PathBuf::from(format!("f{i}.ts")), "bad".to_string(), false))
+            .collect();
+        let lines = parse_failure_warning(many);
+        assert_eq!(lines.len(), PARSE_FAILURES_LISTED + 1);
+        assert_eq!(lines[0], "Warning: Failed to parse f0.ts: bad");
+        assert_eq!(
+            lines[3],
+            "Warning: 7 more files failed to parse (10 in all)."
         );
     }
 

@@ -102,6 +102,8 @@ scopetest affected [OPTIONS]
 | `--verbose` | Print verbose diagnostics to stderr. |
 | `--timings` | Print per-phase timing breakdown to stderr. |
 
+**Test files scopetest cannot parse** run on every change: their imports are unknown, so skipping them could miss a failure. scopetest names a few of them and counts the rest on stderr, and `scopetest why <TEST>` says so for each one.
+
 **Output Formats (`-f` / `--format`):**
 
 | Format | Description | Example |

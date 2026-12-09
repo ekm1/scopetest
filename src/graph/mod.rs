@@ -152,6 +152,8 @@ pub struct SerializedGraph {
     pub barrel_importers: Vec<(PathBuf, Vec<PathBuf>)>,
     pub external_deps: Vec<(PathBuf, Vec<String>)>,
     pub unresolved_imports: Vec<(PathBuf, Vec<String>)>,
+    /// Files the parser could not read imports from.
+    pub unparsed_files: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -161,6 +163,7 @@ pub struct DependencyGraph {
     barrel_importers: HashMap<PathBuf, HashSet<PathBuf>>,
     external_deps: HashMap<PathBuf, Vec<String>>,
     unresolved_imports: HashMap<PathBuf, Vec<String>>,
+    unparsed_files: HashSet<PathBuf>,
     config_hash: [u8; 32],
 }
 
@@ -242,6 +245,7 @@ impl DependencyGraph {
             barrel_importers: HashMap::new(),
             external_deps: HashMap::new(),
             unresolved_imports: HashMap::new(),
+            unparsed_files: HashSet::new(),
             config_hash: [0; 32],
         }
     }
@@ -583,6 +587,7 @@ impl DependencyGraph {
             self.path_to_id.remove(&node.path);
             self.external_deps.remove(&node.path);
             self.unresolved_imports.remove(&node.path);
+            self.unparsed_files.remove(&node.path);
             self.barrel_importers.remove(&node.path);
             self.barrel_importers.retain(|_, importers| {
                 importers.remove(&node.path);
@@ -866,6 +871,26 @@ impl DependencyGraph {
         }
     }
 
+    /// Record whether the parser failed on a file. Its imports are unknown, so
+    /// a test among them must not be skipped for lack of dependencies.
+    pub fn set_unparsed(&mut self, path: &Path, failed: bool) {
+        let norm_path = Self::normalize_rel_path(path);
+        if failed {
+            self.unparsed_files.insert(norm_path);
+        } else {
+            self.unparsed_files.remove(&norm_path);
+        }
+    }
+
+    pub fn is_unparsed(&self, path: &Path) -> bool {
+        self.unparsed_files
+            .contains(&Self::normalize_rel_path(path))
+    }
+
+    pub fn unparsed_files(&self) -> &HashSet<PathBuf> {
+        &self.unparsed_files
+    }
+
     pub fn get_unresolved_imports(&self, path: &Path) -> &[String] {
         if let Some(imports) = self.unresolved_imports.get(path) {
             return imports.as_slice();
@@ -925,6 +950,9 @@ impl DependencyGraph {
             .collect();
         unresolved_imports.sort_by(|a, b| a.0.cmp(&b.0));
 
+        let mut unparsed_files: Vec<PathBuf> = self.unparsed_files.iter().cloned().collect();
+        unparsed_files.sort();
+
         SerializedGraph {
             version: crate::cache::CACHE_VERSION,
             config_hash: self.config_hash,
@@ -933,6 +961,7 @@ impl DependencyGraph {
             barrel_importers,
             external_deps,
             unresolved_imports,
+            unparsed_files,
         }
     }
 
@@ -991,12 +1020,19 @@ impl DependencyGraph {
             .map(|(k, v)| (Self::normalize_rel_path(&k), v))
             .collect();
 
+        let unparsed_files = data
+            .unparsed_files
+            .into_iter()
+            .map(|p| Self::normalize_rel_path(&p))
+            .collect();
+
         Ok(Self {
             graph,
             path_to_id,
             barrel_importers,
             external_deps,
             unresolved_imports,
+            unparsed_files,
             config_hash: data.config_hash,
         })
     }
@@ -1237,6 +1273,7 @@ mod tests {
             barrel_importers: vec![],
             external_deps: vec![],
             unresolved_imports: vec![],
+            unparsed_files: vec![],
         };
         let err = DependencyGraph::deserialize(bad_from).unwrap_err();
         assert_eq!(
@@ -1256,6 +1293,7 @@ mod tests {
             barrel_importers: vec![],
             external_deps: vec![],
             unresolved_imports: vec![],
+            unparsed_files: vec![],
         };
         let err = DependencyGraph::deserialize(bad_to).unwrap_err();
         assert_eq!(
@@ -1584,9 +1622,10 @@ mod tests {
     }
 
     #[test]
-    fn test_serialize_uses_cache_version_3() {
-        assert_eq!(crate::cache::CACHE_VERSION, 3);
+    fn test_serialize_uses_cache_version_4() {
+        // 4 added the list of files that failed to parse.
+        assert_eq!(crate::cache::CACHE_VERSION, 4);
         let graph = DependencyGraph::new();
-        assert_eq!(graph.serialize().version, 3);
+        assert_eq!(graph.serialize().version, 4);
     }
 }

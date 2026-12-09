@@ -1045,6 +1045,7 @@ mod tests {
             barrel_importers: vec![],
             external_deps: vec![],
             unresolved_imports: vec![],
+            unparsed_files: vec![],
         };
         fs::write(
             root.join(".scopetest").join("cache.bin"),

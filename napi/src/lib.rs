@@ -417,6 +417,12 @@ pub fn why(options: JsWhyOptions) -> napi::Result<JsWhyResult> {
             affected: false,
             paths: Vec::new(),
         }),
+        // The parser could not read the test: affected on every change, no known path.
+        WhyResult::Unparsed => Ok(JsWhyResult {
+            in_graph: true,
+            affected: true,
+            paths: Vec::new(),
+        }),
         WhyResult::Affected(dep_paths) => {
             let paths = dep_paths
                 .into_iter()

@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::graph::{DependencyGraph, SerializedGraph};
 
-pub const CACHE_VERSION: u32 = 3;
+pub const CACHE_VERSION: u32 = 4;
 const CACHE_DIR: &str = ".scopetest";
 const CACHE_FILE: &str = "cache.bin";
 
@@ -198,6 +198,7 @@ mod tests {
             barrel_importers: vec![],
             external_deps: vec![],
             unresolved_imports: vec![],
+            unparsed_files: vec![],
         };
         let bytes = postcard::to_allocvec(&bad_version).unwrap();
         fs::write(temp.path().join(CACHE_DIR).join(CACHE_FILE), bytes).unwrap();
@@ -254,6 +255,7 @@ mod tests {
             barrel_importers: vec![],
             external_deps: vec![],
             unresolved_imports: vec![],
+            unparsed_files: vec![],
         };
         let bytes = postcard::to_allocvec(&bad_edges).unwrap();
         fs::write(&cache_file, bytes).unwrap();
@@ -298,7 +300,7 @@ mod tests {
 
     #[test]
     fn test_cache_version_is_3() {
-        assert_eq!(CACHE_VERSION, 3);
+        assert_eq!(CACHE_VERSION, 4);
         let graph = DependencyGraph::new();
         assert_eq!(graph.serialize().version, CACHE_VERSION);
     }

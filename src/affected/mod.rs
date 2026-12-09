@@ -110,6 +110,8 @@ pub enum WhyResult {
     NotInGraph,
     NotAffected,
     Affected(Vec<DependencyPath>),
+    /// The parser could not read this test, so it runs on every change.
+    Unparsed,
 }
 
 pub struct AffectedTestFinder<'a> {
@@ -119,6 +121,24 @@ pub struct AffectedTestFinder<'a> {
 impl<'a> AffectedTestFinder<'a> {
     pub fn new(graph: &'a DependencyGraph) -> Self {
         Self { graph }
+    }
+
+    /// Test files in the graph that the parser could not read.
+    fn unparsed_tests(&self) -> Vec<PathBuf> {
+        let mut tests: Vec<PathBuf> = self
+            .graph
+            .unparsed_files()
+            .iter()
+            .filter(|path| {
+                self.graph
+                    .get_file_id_exact(path)
+                    .and_then(|id| self.graph.get_file_node(id))
+                    .is_some_and(|node| node.is_test || node.kind == NodeKind::Test)
+            })
+            .cloned()
+            .collect();
+        tests.sort();
+        tests
     }
 
     pub fn find_affected(&self, changes: &ChangeSet) -> AffectedResult {
@@ -210,6 +230,15 @@ impl<'a> AffectedTestFinder<'a> {
             }
         }
 
+        // A test the parser rejected has unknown imports: run it on every change
+        // rather than skip it for lack of dependencies.
+        for path in self.unparsed_tests() {
+            if seen_paths.insert(path.clone()) {
+                distances.insert(path.clone(), 1);
+                tests.push(path);
+            }
+        }
+
         tests.sort();
         sources.sort();
 
@@ -246,6 +275,15 @@ impl<'a> AffectedTestFinder<'a> {
 
         if changed_ids.is_empty() {
             return WhyResult::NotAffected;
+        }
+
+        if !changed_ids.contains(&test_id)
+            && self
+                .graph
+                .get_file_path(test_id)
+                .is_some_and(|path| self.graph.is_unparsed(path))
+        {
+            return WhyResult::Unparsed;
         }
 
         let (barrel_edited, importer_to_barrels) =
@@ -404,6 +442,10 @@ impl<'a> AffectedTestFinder<'a> {
     pub fn find_why(&self, test_path: &Path, changes: &ChangeSet) -> Option<DependencyPath> {
         match self.explain_why(test_path, changes, false, false) {
             WhyResult::Affected(mut paths) => paths.drain(..).next(),
+            // Affected, with no known path: the test alone.
+            WhyResult::Unparsed => Some(DependencyPath {
+                chain: vec![test_path.to_path_buf()],
+            }),
             WhyResult::NotInGraph | WhyResult::NotAffected => None,
         }
     }
@@ -415,6 +457,9 @@ impl<'a> AffectedTestFinder<'a> {
     ) -> Vec<DependencyPath> {
         match self.explain_why(test_path, changes, true, false) {
             WhyResult::Affected(paths) => paths,
+            WhyResult::Unparsed => vec![DependencyPath {
+                chain: vec![test_path.to_path_buf()],
+            }],
             WhyResult::NotInGraph | WhyResult::NotAffected => Vec::new(),
         }
     }
@@ -1025,6 +1070,50 @@ mod tests {
         graph.add_dependency(test, component);
 
         graph
+    }
+
+    #[test]
+    fn test_unparsed_test_runs_on_any_change_but_not_without_one() {
+        let mut graph = DependencyGraph::new();
+        let a = graph.add_file(PathBuf::from("src/a.ts"), false);
+        let ok = graph.add_file(PathBuf::from("src/ok.spec.ts"), true);
+        graph.add_file(PathBuf::from("src/broken.spec.ts"), true);
+        graph.add_file(PathBuf::from("src/fixture.ts"), false);
+        graph.add_dependency(ok, a);
+        graph.set_unparsed(Path::new("src/broken.spec.ts"), true);
+        graph.set_unparsed(Path::new("src/fixture.ts"), true);
+
+        let finder = AffectedTestFinder::new(&graph);
+        let changes = ChangeSet {
+            modified: vec![PathBuf::from("src/a.ts")],
+            ..Default::default()
+        };
+        let result = finder.find_affected(&changes);
+        assert_eq!(
+            result.tests,
+            vec![
+                PathBuf::from("src/broken.spec.ts"),
+                PathBuf::from("src/ok.spec.ts")
+            ]
+        );
+        assert!(!result.sources.contains(&PathBuf::from("src/fixture.ts")));
+
+        let none = finder.find_affected(&ChangeSet::default());
+        assert!(none.tests.is_empty());
+
+        assert_eq!(
+            finder.explain_why(Path::new("src/broken.spec.ts"), &changes, false, false),
+            WhyResult::Unparsed
+        );
+        assert_eq!(
+            finder.explain_why(
+                Path::new("src/broken.spec.ts"),
+                &ChangeSet::default(),
+                false,
+                false
+            ),
+            WhyResult::NotAffected
+        );
     }
 
     #[test]
