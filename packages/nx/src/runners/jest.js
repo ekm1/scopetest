@@ -2,6 +2,7 @@
 
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const { needsFilter } = require('../select');
 
 function resolveFrom(request, dirs) {
   return require.resolve(request, { paths: dirs });
@@ -19,7 +20,7 @@ function runJest({ workspaceRoot, projectRoot, config, args = [], filterFile, se
 
   const jestArgs = [jestBin, '--passWithNoTests'];
   if (config) jestArgs.push('--config', config);
-  if (selection.mode !== 'all') {
+  if (needsFilter(selection)) {
     jestArgs.push(`--filter=${require.resolve('./jest-filter.js')}`);
   }
   jestArgs.push(...args);

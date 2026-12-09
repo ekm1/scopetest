@@ -143,3 +143,55 @@ test('nx: same files, different base never reuses a cached empty run', { skip, t
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('nx: nested projects sharing a parent jest config each run only their own tests', { skip, timeout: 300000 }, () => {
+  const root = makeWorkspace();
+  try {
+    const dir = path.join(root, 'ran');
+    const markerTest = (name, importPath) =>
+      `const fs = require('node:fs');\nconst m = require(${JSON.stringify(importPath)});\n` +
+      `test('${name}', () => { fs.mkdirSync(${JSON.stringify(dir)}, { recursive: true }); fs.writeFileSync(${JSON.stringify(path.join(dir, name))}, ''); expect(m.v).toBe(1); });\n`;
+    const files = {
+      // c: one jest config at the parent, two nested projects without one
+      'libs/c/project.json': JSON.stringify({ name: 'c' }),
+      'libs/c/jest.config.js': "module.exports = { testEnvironment: 'node' };\n",
+      'libs/c/src/own.js': 'module.exports = { v: 1 };\n',
+      'libs/c/src/own.test.js': markerTest('c-own', './own.js'),
+      'libs/c/n1/project.json': JSON.stringify({ name: 'c-n1' }),
+      'libs/c/n1/src/n1.js': 'module.exports = { v: 1 };\n',
+      'libs/c/n1/src/n1.test.js': markerTest('c-n1', './n1.js'),
+      'libs/c/n2/project.json': JSON.stringify({ name: 'c-n2' }),
+      'libs/c/n2/src/n2.js': 'module.exports = { v: 1 };\n',
+      'libs/c/n2/src/n2.test.js': markerTest('c-n2', './n2.js'),
+    };
+    for (const [rel, content] of Object.entries(files)) write(root, rel, content);
+    git(root, 'add', '.');
+    git(root, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'nested');
+    git(root, 'branch', '-f', 'main', 'HEAD');
+
+    const show = (name) =>
+      JSON.parse(nx(root, 'show', 'project', name, '--json').out.trim().split('\n').find((l) => l.startsWith('{')));
+    const n1 = show('c-n1').targets['test-affected'];
+    assert.equal(n1.options.config, '../jest.config.js');
+    assert.ok(n1.inputs.includes('{workspaceRoot}/libs/c/jest.config.js'), JSON.stringify(n1.inputs));
+
+    // A change in n1 makes only c-n1 affected, and only its test runs.
+    fs.appendFileSync(path.join(root, 'libs/c/n1/src/n1.js'), '// edit\n');
+    let r = nx(root, 'affected', '-t', 'test-affected', '--outputStyle=static');
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(ran(root), ['c-n1'], r.out);
+
+    // Running everything: each project runs exactly its own tests, none twice.
+    r = nx(root, 'run-many', '-t', 'test-affected', '-p', 'c', 'c-n1', 'c-n2', '--outputStyle=static', '--skip-nx-cache');
+    assert.equal(r.code, 0, r.out);
+    fs.rmSync(dir, { recursive: true, force: true });
+    const env = { ...process.env, SCOPETEST_RUN_ALL: '1' };
+    const all = spawnSync(NX_BIN, ['run-many', '-t', 'test-affected', '-p', 'c', 'c-n1', 'c-n2', '--outputStyle=static', '--skip-nx-cache'],
+      { cwd: root, env: { ...env, SCOPETEST_BIN, NX_DAEMON: 'false', NX_NO_CLOUD: 'true', NX_TUI: 'false' }, encoding: 'utf8' });
+    assert.equal(all.status, 0, all.stdout + all.stderr);
+    assert.deepEqual(ran(root), ['c-n1', 'c-n2', 'c-own'], all.stdout + all.stderr);
+    assert.equal((all.stderr + all.stdout).match(/scopetest: running 1 of 3 test files/g)?.length, 3, all.stdout + all.stderr);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

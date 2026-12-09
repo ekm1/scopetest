@@ -10,6 +10,7 @@ const {
   detectBase,
   forProject,
   makeKeep,
+  needsFilter,
   selectionHash,
   _internal: { underRoot, readPluginOptions },
 } = require('../src/select');
@@ -64,7 +65,7 @@ test('underRoot and forProject keep only files inside the project root', () => {
     known: ['libs/a/1.spec.ts', 'libs/a/3.spec.ts'],
   });
   const all = { mode: 'all', reason: 'x' };
-  assert.equal(forProject(all, 'libs/a'), all);
+  assert.deepEqual(forProject(all, 'libs/a'), all);
 });
 
 test('makeKeep: keeps selected and unknown files, drops known unselected ones', () => {
@@ -77,6 +78,33 @@ test('makeKeep: keeps selected and unknown files, drops known unselected ones', 
   assert.ok(!keep('/ws/a/2.spec.ts'));
   assert.ok(keep('/ws/a/3.test-d.ts'), 'files scopetest does not know about always run');
   assert.ok(makeKeep({ mode: 'all' }, ws)('/ws/a/2.spec.ts'));
+});
+
+test('scope: a shared or parent config keeps only this project\'s files, even when all run', () => {
+  const sel = {
+    mode: 'some',
+    base: 'main',
+    selected: ['libs/c/src/own.spec.ts', 'libs/c/n1/a.spec.ts'],
+    known: ['libs/c/src/own.spec.ts', 'libs/c/n1/a.spec.ts', 'libs/c/n2/b.spec.ts'],
+  };
+  const parent = forProject(sel, 'libs/c', { root: 'libs/c', exclude: ['libs/c/n1', 'libs/c/n2'] });
+  assert.deepEqual(parent.selected, ['libs/c/src/own.spec.ts']);
+  assert.deepEqual(parent.known, ['libs/c/src/own.spec.ts']);
+  const keepParent = makeKeep(parent, '/ws');
+  assert.ok(keepParent('/ws/libs/c/src/own.spec.ts'));
+  assert.ok(!keepParent('/ws/libs/c/n1/a.spec.ts'), 'nested project runs its own tests');
+  assert.ok(!keepParent('/ws/libs/c/n1/unknown.test-d.ts'), 'even ones scopetest does not know');
+  assert.ok(keepParent('/ws/libs/c/src/unknown.test-d.ts'));
+
+  const all = forProject({ mode: 'all', reason: 'x' }, 'libs/c/n1', { root: 'libs/c/n1' });
+  assert.ok(needsFilter(all));
+  const keepAll = makeKeep(all, '/ws');
+  assert.ok(keepAll('/ws/libs/c/n1/a.spec.ts'));
+  assert.ok(!keepAll('/ws/libs/c/n2/b.spec.ts'), 'a shared config finds siblings too');
+  assert.ok(!keepAll('/ws/libs/c/n10/b.spec.ts'), 'root match is by path segment');
+
+  assert.ok(!needsFilter(forProject({ mode: 'all', reason: 'x' }, 'libs/a')));
+  assert.ok(needsFilter(forProject(sel, 'libs/a')));
 });
 
 test('selectionHash is stable, depends on the selection, and marks run-all', () => {

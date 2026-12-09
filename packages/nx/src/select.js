@@ -95,7 +95,7 @@ function readDefaultBase(workspaceRoot) {
  * Returns `{ base }` or `{ runAll: reason }`.
  */
 function detectBase(workspaceRoot, env = process.env) {
-  if (env.SCOPETEST_RUN_ALL === 'true' || env.SCOPETEST === 'off') {
+  if (['true', '1'].includes(env.SCOPETEST_RUN_ALL) || env.SCOPETEST === 'off') {
     return { runAll: 'disabled by SCOPETEST_RUN_ALL or SCOPETEST=off' };
   }
   if (env.SCOPETEST_BASE) return { base: env.SCOPETEST_BASE };
@@ -254,17 +254,31 @@ function underRoot(file, projectRoot) {
 }
 
 /**
- * Narrow a workspace selection to one project. Tests of nested projects stay
- * in the lists; the runner only sees its own test files, so they never run here.
+ * Narrow a workspace selection to one project.
+ *
+ * With `scope`, the runner may find test files that belong to other projects:
+ * a config shared from a parent directory, or nested projects that run their
+ * own tests. The runner then keeps only files under `scope.root` and outside
+ * every `scope.exclude` root, even when every test runs.
  */
-function forProject(selection, projectRoot) {
-  if (selection.mode === 'all') return selection;
+function forProject(selection, projectRoot, scope) {
+  const inScope = scope
+    ? (f) => underRoot(f, scope.root) && !(scope.exclude || []).some((r) => underRoot(f, r))
+    : (f) => underRoot(f, projectRoot);
+  const extra = scope ? { scope: { root: scope.root, exclude: scope.exclude || [] } } : {};
+  if (selection.mode === 'all') return { ...selection, ...extra };
   return {
     mode: 'some',
     base: selection.base,
-    selected: selection.selected.filter((f) => underRoot(f, projectRoot)),
-    known: selection.known.filter((f) => underRoot(f, projectRoot)),
+    selected: selection.selected.filter(inScope),
+    known: selection.known.filter(inScope),
+    ...extra,
   };
+}
+
+/** Whether a runner must filter its test files at all. */
+function needsFilter(projectSelection) {
+  return projectSelection.mode !== 'all' || Boolean(projectSelection.scope);
 }
 
 /** Stable value for Nx's runtime input: what this project would run. */
@@ -280,13 +294,19 @@ function selectionHash(projectSelection) {
  * every test runs, if scopetest selected it, or if scopetest does not know it.
  */
 function makeKeep(projectSelection, workspaceRoot) {
-  if (projectSelection.mode === 'all') return () => true;
+  const { scope } = projectSelection;
+  const absRoot = (r) => path.resolve(workspaceRoot, r);
+  const inside = (file, root) => file === root || file.startsWith(`${root}${path.sep}`);
+  const inScope = scope
+    ? (file) => inside(file, absRoot(scope.root)) && !scope.exclude.some((r) => inside(file, absRoot(r)))
+    : () => true;
+  if (projectSelection.mode === 'all') return (file) => inScope(path.resolve(file));
   const abs = (f) => path.resolve(workspaceRoot, f);
   const selected = new Set(projectSelection.selected.map(abs));
   const known = new Set(projectSelection.known.map(abs));
   return (file) => {
     const resolved = path.resolve(file);
-    return selected.has(resolved) || !known.has(resolved);
+    return inScope(resolved) && (selected.has(resolved) || !known.has(resolved));
   };
 }
 
@@ -308,6 +328,7 @@ module.exports = {
   detectBase,
   forProject,
   makeKeep,
+  needsFilter,
   readFilterFile,
   resolveScopetestBin,
   selectionHash,

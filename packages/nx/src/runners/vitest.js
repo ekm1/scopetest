@@ -2,6 +2,7 @@
 
 const { spawn } = require('node:child_process');
 const path = require('node:path');
+const { needsFilter } = require('../select');
 
 /** Run Vitest for one project in a child process (Vitest's API is ESM-only). */
 function runVitest({ workspaceRoot, projectRoot, config, options = {}, filterFile, selection }) {
@@ -10,7 +11,7 @@ function runVitest({ workspaceRoot, projectRoot, config, options = {}, filterFil
     require.resolve('./vitest-runner.mjs'),
     cwd,
     config ? path.resolve(cwd, config) : '',
-    selection.mode === 'all' ? '' : filterFile,
+    needsFilter(selection) ? filterFile : '',
     JSON.stringify(options),
   ];
   return new Promise((resolve) => {

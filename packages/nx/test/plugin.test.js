@@ -15,7 +15,7 @@ async function nodesFor(files, { rootDeps = {}, namedInputs = {}, options = {} }
   const ws = tempDir();
   write(ws, 'package.json', JSON.stringify({ devDependencies: rootDeps }));
   for (const [rel, content] of Object.entries(files)) write(ws, rel, content);
-  const configFiles = Object.keys(files).filter((f) => /(jest|vitest)\.config\./.test(f));
+  const configFiles = Object.keys(files).filter((f) => /(jest|vitest|vite)\.config\./.test(f));
   const results = await createNodesFn(configFiles, options, {
     workspaceRoot: ws,
     nxJsonConfiguration: { namedInputs },
@@ -55,6 +55,25 @@ test('infers one target per project with the right runner', async () => {
   assert.equal(nodes['libs/a'].target.cache, true);
 });
 
+test('vite.config counts only with a test block; vitest.config wins over it', async () => {
+  const nodes = await nodesFor({
+    'apps/web/project.json': '{}',
+    'apps/web/vite.config.ts': 'export default defineConfig({ plugins: [], test: { globals: true } });',
+    'apps/site/project.json': '{}',
+    'apps/site/vite.config.ts': 'export default defineConfig({ plugins: [] });',
+    'libs/c/package.json': '{}',
+    'libs/c/vite.config.mts': 'export default { test: {} };',
+    'libs/c/vitest.config.mts': 'export default { test: {} };',
+    'libs/d/project.json': '{}',
+    'libs/d/jest.config.ts': '',
+    'libs/d/vite.config.ts': 'export default { test: {} };',
+  });
+  assert.deepEqual(Object.keys(nodes).sort(), ['apps/web', 'libs/c', 'libs/d']);
+  assert.deepEqual(nodes['apps/web'].target.options, { runner: 'vitest', config: 'vite.config.ts' });
+  assert.equal(nodes['libs/c'].target.options.config, 'vitest.config.mts');
+  assert.equal(nodes['libs/d'].target.options.runner, 'vitest');
+});
+
 test('inputs: named inputs, runner dependency, selection hash and env', async () => {
   const withProd = await nodesFor(
     { 'libs/a/project.json': '{}', 'libs/a/jest.config.ts': '' },
@@ -81,6 +100,65 @@ test('options: target name, workspace root and dependsOn', async () => {
     { options: { targetName: 'tst', includeWorkspaceRoot: true, dependsOn: ['build'] } },
   );
   assert.deepEqual(nodes['.'].target.dependsOn, ['build']);
+});
+
+test('nested projects without a config of their own share the parent config', async () => {
+  const ws = tempDir();
+  write(ws, 'package.json', '{}');
+  const files = {
+    'libs/c/project.json': '{}',
+    'libs/c/jest.config.ts': 'export default {};',
+    'libs/c/n1/project.json': '{}',
+    'libs/c/n1/deep/project.json': '{}',
+    'libs/c/n2/project.json': '{}',
+    'libs/c/n2/jest.config.ts': 'export default {};',
+    'libs/c/n2/inner/project.json': '{}',
+    'libs/c/node_modules/x/project.json': '{}',
+    'libs/c/.hidden/project.json': '{}',
+    'libs/c/src/index.ts': '',
+  };
+  for (const [rel, content] of Object.entries(files)) write(ws, rel, content);
+  const run = (options) =>
+    createNodesFn(['libs/c/jest.config.ts', 'libs/c/n2/jest.config.ts'], options, {
+      workspaceRoot: ws,
+      nxJsonConfiguration: {},
+    });
+  const byFile = Object.fromEntries((await run({})).map(([file, r]) => [file, r.projects]));
+
+  const parent = byFile['libs/c/jest.config.ts'];
+  assert.deepEqual(Object.keys(parent).sort(), ['libs/c', 'libs/c/n1', 'libs/c/n1/deep']);
+  assert.equal(parent['libs/c'].targets['test-affected'].options.config, 'jest.config.ts');
+  const n1 = parent['libs/c/n1'].targets['test-affected'];
+  assert.equal(n1.options.config, '../jest.config.ts');
+  assert.equal(parent['libs/c/n1/deep'].targets['test-affected'].options.config, '../../jest.config.ts');
+  assert.ok(n1.inputs.includes('{workspaceRoot}/libs/c/jest.config.ts'));
+  assert.ok(!parent['libs/c'].targets['test-affected'].inputs.some((i) => typeof i === 'string' && i.startsWith('{workspaceRoot}')));
+
+  // n2 has its own config: its own target, and its nested project inherits from it.
+  assert.deepEqual(Object.keys(byFile['libs/c/n2/jest.config.ts']).sort(), ['libs/c/n2', 'libs/c/n2/inner']);
+
+  const off = Object.fromEntries((await run({ nestedProjects: false })).map(([file, r]) => [file, r.projects]));
+  assert.deepEqual(Object.keys(off['libs/c/jest.config.ts']), ['libs/c']);
+});
+
+test('executor scope: excludes nested projects with a scopetest target; set for shared configs', () => {
+  const { testScope } = require('../src/executors/test/executor');
+  const st = { t: { executor: '@scopetest/nx:test' } };
+  const ctx = (projectName) => ({
+    projectName,
+    projectsConfigurations: {
+      projects: {
+        c: { root: 'libs/c', targets: st },
+        n1: { root: 'libs/c/n1', targets: st },
+        n3: { root: 'libs/c/n3', targets: { test: { executor: '@nx/jest:jest' } } },
+        cc: { root: 'libs/cc', targets: st },
+        a: { root: 'libs/a', targets: st },
+      },
+    },
+  });
+  assert.deepEqual(testScope(ctx('c'), 'libs/c', 'jest.config.ts'), { root: 'libs/c', exclude: ['libs/c/n1'] });
+  assert.deepEqual(testScope(ctx('n1'), 'libs/c/n1', '../jest.config.ts'), { root: 'libs/c/n1', exclude: [] });
+  assert.equal(testScope(ctx('a'), 'libs/a', 'jest.config.ts'), undefined);
 });
 
 test('ownerLookup picks the deepest project root', () => {

@@ -10,11 +10,28 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const CONFIG_GLOB = '**/{jest,vitest}.config.{js,cjs,mjs,ts,cts,mts}';
+const CONFIG_GLOB = '**/{jest,vitest,vite}.config.{js,cjs,mjs,ts,cts,mts}';
 const RUNTIME_SCRIPT = 'node_modules/@scopetest/nx/bin/scopetest-nx.js';
 
 function runnerFor(configFile) {
-  return path.basename(configFile).startsWith('vitest.') ? 'vitest' : 'jest';
+  return path.basename(configFile).startsWith('jest.') ? 'jest' : 'vitest';
+}
+
+// When one directory has several configs, Vitest reads vitest.config before
+// vite.config; Vitest is preferred over Jest.
+const PRIORITY = { vitest: 3, vite: 2, jest: 1 };
+function priority(configFile) {
+  return PRIORITY[path.basename(configFile).split('.')[0]] || 0;
+}
+
+/** A vite.config only counts when it configures Vitest (a `test` block). */
+function configuresTests(workspaceRoot, configFile) {
+  if (!path.basename(configFile).startsWith('vite.')) return true;
+  try {
+    return /\btest\s*:/.test(fs.readFileSync(path.join(workspaceRoot, configFile), 'utf8'));
+  } catch {
+    return false;
+  }
 }
 
 function isProjectRoot(workspaceRoot, projectRoot) {
@@ -35,9 +52,43 @@ function rootDependencies(workspaceRoot) {
   }
 }
 
+const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', 'coverage', 'out', 'tmp']);
+const MAX_NESTED_DEPTH = 8;
+
+/**
+ * Projects (directories with a project.json) nested under `root` that have no
+ * test config of their own. They run their tests through the parent's config,
+ * as `@nx/jest:jest` targets with a shared `jestConfig` do. Stops at nested
+ * roots that have their own config: those get their own target.
+ */
+function nestedProjects(workspaceRoot, root, ownRoots) {
+  const found = [];
+  const walk = (dir, depth) => {
+    if (depth > MAX_NESTED_DEPTH) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(path.join(workspaceRoot, dir), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+      const child = `${dir}/${entry.name}`;
+      if (ownRoots.has(child)) continue;
+      if (fs.existsSync(path.join(workspaceRoot, child, 'project.json'))) found.push(child);
+      walk(child, depth + 1);
+    }
+  };
+  walk(root, 1);
+  return found;
+}
+
 function buildTarget(runner, configFile, projectRoot, options, context, deps) {
   const namedInputs = context.nxJsonConfiguration?.namedInputs || {};
   const inputs = 'production' in namedInputs ? ['default', '^production'] : ['default', '^default'];
+  const configRoot = path.dirname(configFile).split(path.sep).join('/');
+  // A config shared from a parent directory is not among this project's files.
+  if (configRoot !== projectRoot) inputs.push(`{workspaceRoot}/${configFile}`);
   if (deps[runner]) inputs.push({ externalDependencies: [runner] });
   inputs.push(
     // What this project would run: different selections never share a cache entry.
@@ -47,7 +98,7 @@ function buildTarget(runner, configFile, projectRoot, options, context, deps) {
   );
   const target = {
     executor: '@scopetest/nx:test',
-    options: { runner, config: path.basename(configFile) },
+    options: { runner, config: path.relative(projectRoot, configFile).split(path.sep).join('/') },
     cache: true,
     inputs,
     outputs: [],
@@ -68,29 +119,27 @@ async function createNodesInternal(configFiles, options = {}, context) {
     const projectRoot = path.dirname(file).split(path.sep).join('/');
     if (projectRoot === '.' && !options.includeWorkspaceRoot) continue;
     if (!isProjectRoot(context.workspaceRoot, projectRoot)) continue;
+    if (!configuresTests(context.workspaceRoot, file)) continue;
     const existing = byRoot.get(projectRoot);
-    // Prefer Vitest when a project has both configs.
-    if (!existing || (runnerFor(existing) === 'jest' && runnerFor(file) === 'vitest')) {
-      byRoot.set(projectRoot, file);
-    }
+    if (!existing || priority(file) > priority(existing)) byRoot.set(projectRoot, file);
   }
 
+  const ownRoots = new Set(byRoot.keys());
   const results = [];
   for (const [projectRoot, file] of byRoot) {
     const runner = runnerFor(file);
-    results.push([
-      file,
-      {
-        projects: {
-          [projectRoot]: {
-            root: projectRoot,
-            targets: {
-              [targetName]: buildTarget(runner, file, projectRoot, options, context, deps),
-            },
-          },
-        },
-      },
-    ]);
+    const roots = [projectRoot];
+    if (options.nestedProjects !== false && projectRoot !== '.') {
+      roots.push(...nestedProjects(context.workspaceRoot, projectRoot, ownRoots));
+    }
+    const projects = {};
+    for (const root of roots) {
+      projects[root] = {
+        root,
+        targets: { [targetName]: buildTarget(runner, file, root, options, context, deps) },
+      };
+    }
+    results.push([file, { projects }]);
   }
   return results;
 }
@@ -167,5 +216,5 @@ module.exports = {
   createNodes,
   createNodesV2: createNodes,
   createDependencies,
-  _internal: { buildTarget, runnerFor, dependenciesFromGraph, ownerLookup, CONFIG_GLOB },
+  _internal: { buildTarget, nestedProjects, runnerFor, dependenciesFromGraph, ownerLookup, CONFIG_GLOB },
 };

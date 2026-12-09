@@ -5,6 +5,12 @@ export interface ScopetestNxPluginOptions {
   targetName?: string;
   /** Also infer a target for a config file at the workspace root. Default: false. */
   includeWorkspaceRoot?: boolean;
+  /**
+   * Give projects nested under a config's directory that have a project.json
+   * but no config of their own a target that runs their tests through the
+   * parent config. Default: true.
+   */
+  nestedProjects?: boolean;
   /** dependsOn for the inferred target, e.g. ["build"]. */
   dependsOn?: Array<string | Record<string, unknown>>;
 }

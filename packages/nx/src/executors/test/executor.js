@@ -1,9 +1,33 @@
 'use strict';
 
 const fs = require('node:fs');
+const path = require('node:path');
 const { computeSelection, forProject, writeFilterFile } = require('../../select');
 const { runJest } = require('../../runners/jest');
 const { runVitest } = require('../../runners/vitest');
+
+const posix = (p) => p.split(path.sep).join('/').replace(/\/+$/, '');
+
+/**
+ * Which test files this project owns, when its runner can see others' files:
+ * nested projects with their own scopetest target run their own tests, and a
+ * config shared from a parent directory finds the parent's tests too.
+ */
+function testScope(context, projectRoot, config) {
+  const root = posix(projectRoot);
+  const projects = context.projectsConfigurations.projects;
+  const exclude = Object.entries(projects)
+    .filter(([name, p]) => name !== context.projectName && p.root)
+    .map(([, p]) => p)
+    .filter((p) => {
+      const r = posix(p.root);
+      return r !== root && (root === '.' || root === '' || r.startsWith(`${root}/`));
+    })
+    .filter((p) => Object.values(p.targets || {}).some((t) => t.executor === '@scopetest/nx:test'))
+    .map((p) => posix(p.root));
+  const shared = Boolean(config) && path.normalize(config).startsWith('..');
+  return exclude.length || shared ? { root, exclude } : undefined;
+}
 
 /**
  * `@scopetest/nx:test`: run only the test files of this project that the
@@ -18,6 +42,7 @@ module.exports = async function scopetestTestExecutor(options, context) {
   const selection = forProject(
     computeSelection(workspaceRoot, { base: options.base, log }),
     projectRoot,
+    testScope(context, projectRoot, options.config),
   );
   if (selection.mode === 'all') {
     log(`scopetest: running all tests of ${context.projectName} (${selection.reason})`);
@@ -45,3 +70,5 @@ module.exports = async function scopetestTestExecutor(options, context) {
     fs.rmSync(filterFile, { force: true });
   }
 };
+
+module.exports.testScope = testScope;
