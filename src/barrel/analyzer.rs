@@ -22,6 +22,7 @@ pub struct ExportSource {
     pub source_path: PathBuf,
     pub original_name: Option<String>,
     pub is_type_only: bool,
+    pub is_namespace: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -434,6 +435,7 @@ impl BarrelAnalyzer {
                 source_path: target_rel.clone(),
                 original_name: None,
                 is_type_only: export_all.is_type_only,
+                is_namespace: true,
             },
         );
 
@@ -511,6 +513,7 @@ impl BarrelAnalyzer {
                         source_path: rel_path.to_path_buf(),
                         original_name: None,
                         is_type_only: false,
+                        is_namespace: false,
                     },
                 );
                 usize::MAX
@@ -544,6 +547,7 @@ impl BarrelAnalyzer {
                     source_path: target_rel.clone(),
                     original_name: None,
                     is_type_only,
+                    is_namespace: true,
                 },
             );
             if !is_type_only && target_is_barrel {
@@ -578,14 +582,18 @@ impl BarrelAnalyzer {
             }
 
             if let Some(target_source) = nested_info.exports.get(&target_symbol) {
-                let leaf_name = target_source
-                    .original_name
-                    .clone()
-                    .unwrap_or_else(|| target_symbol.clone());
-                let original_name = if leaf_name != exported_name {
-                    Some(leaf_name)
-                } else {
+                let original_name = if target_source.is_namespace {
                     None
+                } else {
+                    let leaf_name = target_source
+                        .original_name
+                        .clone()
+                        .unwrap_or_else(|| target_symbol.clone());
+                    if leaf_name != exported_name {
+                        Some(leaf_name)
+                    } else {
+                        None
+                    }
                 };
                 info.exports.insert(
                     exported_name.to_string(),
@@ -593,6 +601,7 @@ impl BarrelAnalyzer {
                         source_path: target_source.source_path.clone(),
                         original_name,
                         is_type_only: is_type_only || target_source.is_type_only,
+                        is_namespace: target_source.is_namespace,
                     },
                 );
             } else {
@@ -607,6 +616,7 @@ impl BarrelAnalyzer {
                         source_path: target_rel,
                         original_name,
                         is_type_only,
+                        is_namespace: false,
                     },
                 );
             }
@@ -624,6 +634,7 @@ impl BarrelAnalyzer {
                 source_path: target_rel,
                 original_name,
                 is_type_only,
+                is_namespace: false,
             },
         );
         usize::MAX
@@ -829,6 +840,7 @@ mod tests {
                 source_path: PathBuf::from("pkg/components/Button.tsx"),
                 original_name: Some("RealButton".to_string()),
                 is_type_only: false,
+                is_namespace: false,
             }
         );
         assert_eq!(
@@ -837,6 +849,7 @@ mod tests {
                 source_path: PathBuf::from("pkg/components/Button.tsx"),
                 original_name: Some("RealButton".to_string()),
                 is_type_only: false,
+                is_namespace: false,
             }
         );
         assert_eq!(
@@ -845,6 +858,7 @@ mod tests {
                 source_path: PathBuf::from("pkg/components/Button.tsx"),
                 original_name: Some("ButtonProps".to_string()),
                 is_type_only: true,
+                is_namespace: false,
             }
         );
         assert!(
@@ -908,6 +922,7 @@ mod tests {
                 source_path: PathBuf::from("named_sub/Widget.tsx"),
                 original_name: Some("WidgetImpl".to_string()),
                 is_type_only: false,
+                is_namespace: false,
             }
         );
     }
@@ -981,6 +996,7 @@ mod tests {
                 source_path: PathBuf::from("utils/index.ts"),
                 original_name: None,
                 is_type_only: false,
+                is_namespace: true,
             }
         );
         assert_eq!(
@@ -989,6 +1005,7 @@ mod tests {
                 source_path: PathBuf::from("direct.ts"),
                 original_name: None,
                 is_type_only: false,
+                is_namespace: true,
             }
         );
         assert!(info.has_side_effects);
@@ -1265,5 +1282,107 @@ mod tests {
         assert!(!found.contains(&PathBuf::from("plain/index.ts")));
         assert!(!found.contains(&PathBuf::from("nonbarrel.ts")));
         assert!(!found.contains(&PathBuf::from("node_modules/pkg/index.ts")));
+    }
+
+    #[test]
+    fn test_namespace_reexport_flag_and_multi_hop_propagation() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        write_file(root, "sub/a.ts", "export const x = 1;\n");
+        write_file(
+            root,
+            "sub/index.ts",
+            "\
+export * as utils from './a';
+import * as ns from './a';
+export { ns };
+export { x } from './a';
+",
+        );
+        write_file(
+            root,
+            "default_ns/index.ts",
+            "\
+import * as ns from '../sub/a';
+export default ns;
+",
+        );
+        write_file(
+            root,
+            "index.ts",
+            "\
+export { utils, utils as renamedUtils, ns, x } from './sub';
+export { default as defaultNs } from './default_ns';
+",
+        );
+        write_file(root, "star/index.ts", "export * from '../sub';\n");
+
+        let mut analyzer = BarrelAnalyzer::new(root.to_path_buf());
+
+        let sub_exports = analyzer.analyze_barrel(Path::new("sub/index.ts"));
+        assert_eq!(
+            sub_exports["utils"],
+            ExportSource {
+                source_path: PathBuf::from("sub/a.ts"),
+                original_name: None,
+                is_type_only: false,
+                is_namespace: true,
+            }
+        );
+        assert_eq!(
+            sub_exports["ns"],
+            ExportSource {
+                source_path: PathBuf::from("sub/a.ts"),
+                original_name: None,
+                is_type_only: false,
+                is_namespace: true,
+            }
+        );
+        assert_eq!(
+            sub_exports["x"],
+            ExportSource {
+                source_path: PathBuf::from("sub/a.ts"),
+                original_name: None,
+                is_type_only: false,
+                is_namespace: false,
+            }
+        );
+
+        let default_ns_exports = analyzer.analyze_barrel(Path::new("default_ns/index.ts"));
+        assert_eq!(
+            default_ns_exports["default"],
+            ExportSource {
+                source_path: PathBuf::from("sub/a.ts"),
+                original_name: None,
+                is_type_only: false,
+                is_namespace: true,
+            }
+        );
+
+        // Multi-hop named re-export through nested barrels propagates `is_namespace`
+        // and keeps `original_name: None` even when renamed.
+        let top_exports = analyzer.analyze_barrel(Path::new("index.ts"));
+        for name in ["utils", "renamedUtils", "ns", "defaultNs"] {
+            assert_eq!(
+                top_exports[name],
+                ExportSource {
+                    source_path: PathBuf::from("sub/a.ts"),
+                    original_name: None,
+                    is_type_only: false,
+                    is_namespace: true,
+                },
+                "expected namespace export for `{name}`"
+            );
+        }
+        assert!(!top_exports["x"].is_namespace);
+
+        // Multi-hop `export *` also preserves `is_namespace`.
+        let star_exports = analyzer.analyze_barrel(Path::new("star/index.ts"));
+        assert!(star_exports["utils"].is_namespace);
+        assert_eq!(star_exports["utils"].original_name, None);
+        assert!(star_exports["ns"].is_namespace);
+        assert_eq!(star_exports["ns"].original_name, None);
+        assert!(!star_exports["x"].is_namespace);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 use ignore::WalkBuilder;
@@ -265,17 +265,23 @@ pub fn apply_framework_edges(
     graph: &mut DependencyGraph,
     resolver: &PathResolver,
 ) -> usize {
-    let discovery = discover_framework_files(root, config);
+    apply_framework_edges_for_parsed(root, config, graph, resolver, None)
+}
 
-    let mut initial_nodes: Vec<(FileId, PathBuf, NodeKind, bool)> = graph
-        .get_all_files()
-        .into_iter()
-        .filter_map(|id| {
-            let node = graph.get_file_node(id)?;
-            Some((id, node.path.clone(), node.kind, node.is_test))
-        })
-        .collect();
-    initial_nodes.sort_by(|a, b| a.1.cmp(&b.1));
+/// Applies implicit framework and asset dependency edges to `graph`.
+///
+/// When `angular_assets` is `Some(map)`, Angular component asset edges are resolved directly
+/// from the pre-extracted URL map instead of re-reading every TypeScript file on disk.
+/// When `angular_assets` is `None`, falls back to scanning `.ts` nodes on disk.
+pub fn apply_framework_edges_for_parsed(
+    root: &Path,
+    config: &Config,
+    graph: &mut DependencyGraph,
+    resolver: &PathResolver,
+    angular_assets: Option<&HashMap<PathBuf, Vec<String>>>,
+) -> usize {
+    let discovery = discover_framework_files(root, config);
+    let initial_nodes = collect_initial_nodes(graph);
 
     let mut added = 0usize;
     added += apply_snapshot_edges(root, graph, &discovery.snapshots);
@@ -288,10 +294,136 @@ pub fn apply_framework_edges(
         &initial_nodes,
         &discovery.convention_files,
     );
-    added += apply_angular_component_edges(root, config, graph, resolver, &initial_nodes);
+    added += apply_angular_component_edges(
+        root,
+        config,
+        graph,
+        resolver,
+        &initial_nodes,
+        angular_assets,
+    );
     added += apply_test_config_edges(root, config, graph, resolver, &discovery.test_configs);
 
     added
+}
+
+/// Incrementally applies implicit framework and asset dependency edges for `touched_rel_paths`.
+///
+/// Always applies any pre-extracted `angular_assets` entries (`O(len(angular_assets))`), and
+/// skips the repository directory walk completely when none of `touched_rel_paths` can affect
+/// snapshots, `__mocks__`, framework conventions, or test config `setupFiles`.
+pub fn apply_framework_edges_incremental(
+    root: &Path,
+    config: &Config,
+    graph: &mut DependencyGraph,
+    resolver: &PathResolver,
+    touched_rel_paths: &[PathBuf],
+    angular_assets: &HashMap<PathBuf, Vec<String>>,
+) -> usize {
+    let mut added =
+        apply_angular_component_edges_from_map(root, config, graph, resolver, angular_assets);
+
+    let mut need_snapshots = false;
+    let mut need_mocks = false;
+    let mut need_conventions = false;
+    let mut need_test_configs = false;
+
+    for raw_path in touched_rel_paths {
+        let norm = DependencyGraph::normalize_rel_path(raw_path);
+        let is_test = config.is_test_file(&norm)
+            || graph
+                .get_file_id_relative(root, &norm)
+                .and_then(|id| graph.get_file_node(id))
+                .is_some_and(|node| node.is_test || node.kind == NodeKind::Test);
+
+        if is_snapshot_file(&norm) || is_test {
+            need_snapshots = true;
+        }
+        if has_dir_component(&norm, "__mocks__") {
+            need_mocks = true;
+        }
+        if convention_stem(&norm, config).is_some() || is_in_convention_dir(&norm) {
+            need_conventions = true;
+        }
+        if is_test_config_file(&norm) || is_test {
+            need_test_configs = true;
+        }
+    }
+
+    if !need_snapshots && !need_mocks && !need_conventions && !need_test_configs {
+        return added;
+    }
+
+    let discovery = discover_framework_files(root, config);
+
+    if need_snapshots {
+        added += apply_snapshot_edges(root, graph, &discovery.snapshots);
+    }
+    if need_mocks {
+        added += apply_mock_edges(root, config, graph, resolver, &discovery.mocks);
+    }
+    if need_conventions {
+        let initial_nodes = collect_initial_nodes(graph);
+        added += apply_convention_edges(
+            root,
+            config,
+            graph,
+            resolver,
+            &initial_nodes,
+            &discovery.convention_files,
+        );
+    }
+    if need_test_configs {
+        added += apply_test_config_edges(root, config, graph, resolver, &discovery.test_configs);
+    }
+
+    added
+}
+
+fn collect_initial_nodes(graph: &DependencyGraph) -> Vec<(FileId, PathBuf, NodeKind, bool)> {
+    let mut initial_nodes: Vec<(FileId, PathBuf, NodeKind, bool)> = graph
+        .get_all_files()
+        .into_iter()
+        .filter_map(|id| {
+            let node = graph.get_file_node(id)?;
+            Some((id, node.path.clone(), node.kind, node.is_test))
+        })
+        .collect();
+    initial_nodes.sort_by(|a, b| a.1.cmp(&b.1));
+    initial_nodes
+}
+
+fn is_snapshot_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("snap"))
+}
+
+fn is_test_config_file(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    file_name.starts_with("jest.config.")
+        || file_name.starts_with("vitest.config.")
+        || matches!(
+            file_name,
+            "vite.config.ts"
+                | "vite.config.mts"
+                | "vite.config.cts"
+                | "vite.config.js"
+                | "vite.config.mjs"
+                | "vite.config.cjs"
+                | "package.json"
+        )
+}
+
+fn is_in_convention_dir(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    has_dir_component(parent, "app")
+        || has_dir_component(parent, "pages")
+        || has_dir_component(parent, "routes")
 }
 
 fn discover_framework_files(root: &Path, config: &Config) -> WalkDiscovery {
@@ -347,11 +479,7 @@ fn discover_framework_files(root: &Path, config: &Config) -> WalkDiscovery {
             continue;
         }
 
-        if norm_rel
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("snap"))
-        {
+        if is_snapshot_file(&norm_rel) {
             discovery.snapshots.push(norm_rel.clone());
         }
 
@@ -359,9 +487,7 @@ fn discover_framework_files(root: &Path, config: &Config) -> WalkDiscovery {
             discovery.mocks.push(norm_rel.clone());
         }
 
-        if let Some(file_name) = norm_rel.file_name().and_then(|n| n.to_str())
-            && (file_name.starts_with("jest.config.") || file_name.starts_with("vitest.config."))
-        {
+        if is_test_config_file(&norm_rel) {
             discovery.test_configs.push(norm_rel.clone());
         }
 
@@ -866,7 +992,12 @@ fn apply_angular_component_edges(
     graph: &mut DependencyGraph,
     resolver: &PathResolver,
     initial_nodes: &[(FileId, PathBuf, NodeKind, bool)],
+    angular_assets: Option<&HashMap<PathBuf, Vec<String>>>,
 ) -> usize {
+    if let Some(assets_map) = angular_assets {
+        return apply_angular_component_edges_from_map(root, config, graph, resolver, assets_map);
+    }
+
     let mut added = 0usize;
 
     for &(comp_id, ref comp_rel, node_kind, _) in initial_nodes {
@@ -893,6 +1024,54 @@ fn apply_angular_component_edges(
             }
             if let Some(asset_rel) =
                 resolve_component_asset(root, config, resolver, comp_rel, &abs_comp_path, trimmed)
+            {
+                let asset_id = get_or_add_asset_node(root, graph, &asset_rel);
+                added += add_edge_counted(graph, comp_id, asset_id, EdgeKind::Asset);
+            }
+        }
+    }
+
+    added
+}
+
+fn apply_angular_component_edges_from_map(
+    root: &Path,
+    config: &Config,
+    graph: &mut DependencyGraph,
+    resolver: &PathResolver,
+    angular_assets: &HashMap<PathBuf, Vec<String>>,
+) -> usize {
+    if angular_assets.is_empty() {
+        return 0;
+    }
+
+    let mut entries: Vec<(&PathBuf, &Vec<String>)> = angular_assets.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+
+    let mut added = 0usize;
+    for (comp_rel, urls) in entries {
+        if urls.is_empty() {
+            continue;
+        }
+        let norm_comp = DependencyGraph::normalize_rel_path(comp_rel);
+        let Some(comp_id) = graph.get_file_id_relative(root, &norm_comp) else {
+            continue;
+        };
+        if graph
+            .get_file_node(comp_id)
+            .is_none_or(|node| node.kind == NodeKind::Asset)
+        {
+            continue;
+        }
+
+        let abs_comp_path = root.join(&norm_comp);
+        for url in urls {
+            let trimmed = url.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(asset_rel) =
+                resolve_component_asset(root, config, resolver, &norm_comp, &abs_comp_path, trimmed)
             {
                 let asset_id = get_or_add_asset_node(root, graph, &asset_rel);
                 added += add_edge_counted(graph, comp_id, asset_id, EdgeKind::Asset);
@@ -1173,16 +1352,21 @@ fn extract_setup_item_string(expr: &Expression<'_>) -> Option<String> {
 }
 
 fn extract_setup_entries(source: &str, abs_path: &Path) -> Vec<String> {
-    let mut entries = Vec::new();
+    if !source.contains("setupFiles") {
+        return Vec::new();
+    }
 
-    if abs_path
+    let is_json = abs_path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(source) {
-            collect_setup_from_json(&val, &mut entries);
-        }
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+
+    let mut entries = if is_json {
+        let is_package_json = abs_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "package.json");
+        extract_setup_files_from_json(source, is_package_json)
     } else {
         let allocator = Allocator::default();
         let source_type = SourceType::from_path(abs_path).unwrap_or_else(|_| SourceType::ts());
@@ -1191,14 +1375,35 @@ fn extract_setup_entries(source: &str, abs_path: &Path) -> Vec<String> {
             entries: Vec::new(),
         };
         visitor.visit_program(&parsed.program);
-        entries = visitor.entries;
-    }
+        visitor.entries
+    };
 
     let mut seen = HashSet::new();
     entries.retain(|e| {
         let trimmed = e.trim();
         !trimmed.is_empty() && seen.insert(trimmed.to_string())
     });
+    entries
+}
+
+fn extract_setup_files_from_json(source: &str, is_package_json: bool) -> Vec<String> {
+    let mut entries = Vec::new();
+    if is_package_json && !source.contains("\"jest\"") && !source.contains("\"vitest\"") {
+        return entries;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(source) else {
+        return entries;
+    };
+    if is_package_json {
+        if let Some(jest_cfg) = val.get("jest") {
+            collect_setup_from_json(jest_cfg, &mut entries);
+        }
+        if let Some(vitest_cfg) = val.get("vitest") {
+            collect_setup_from_json(vitest_cfg, &mut entries);
+        }
+    } else {
+        collect_setup_from_json(&val, &mut entries);
+    }
     entries
 }
 
@@ -2027,6 +2232,404 @@ export class WidgetComponent {}
             graph
                 .get_file_id(Path::new("node_modules/fake/post.spec.ts.snap"))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn test_adapter_vite_config_setup_files() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("packages/ui/src")).unwrap();
+
+        fs::write(
+            root.join("vite.config.ts"),
+            r#"
+import { defineConfig } from 'vite';
+export default defineConfig({
+  test: {
+    setupFiles: ['./jest.setup.ts'],
+  },
+});
+"#,
+        )
+        .unwrap();
+        fs::write(root.join("jest.setup.ts"), "export {};").unwrap();
+        fs::write(root.join("src/app.spec.ts"), "describe('app', () => {});").unwrap();
+
+        fs::write(
+            root.join("packages/ui/vite.config.mjs"),
+            r#"
+export default {
+  test: {
+    setupFiles: ['./ui.setup.ts'],
+  },
+};
+"#,
+        )
+        .unwrap();
+        fs::write(root.join("packages/ui/ui.setup.ts"), "export {};").unwrap();
+        fs::write(
+            root.join("packages/ui/src/btn.spec.ts"),
+            "describe('btn', () => {});",
+        )
+        .unwrap();
+
+        let config = Config::default();
+        let graph = GraphBuilder::new(root.to_path_buf(), config.clone())
+            .build()
+            .unwrap();
+
+        let root_setup_id = graph.get_file_id(Path::new("jest.setup.ts")).unwrap();
+        let ui_setup_id = graph
+            .get_file_id(Path::new("packages/ui/ui.setup.ts"))
+            .unwrap();
+        let app_test_id = graph.get_file_id(Path::new("src/app.spec.ts")).unwrap();
+        let ui_test_id = graph
+            .get_file_id(Path::new("packages/ui/src/btn.spec.ts"))
+            .unwrap();
+
+        assert!(
+            graph
+                .get_dependencies_with_edges(app_test_id)
+                .iter()
+                .any(|(id, data)| *id == root_setup_id && data.kind == EdgeKind::Framework)
+        );
+        assert!(!graph.get_dependencies(app_test_id).contains(&ui_setup_id));
+
+        assert!(
+            graph
+                .get_dependencies_with_edges(ui_test_id)
+                .iter()
+                .any(|(id, data)| *id == ui_setup_id && data.kind == EdgeKind::Framework)
+        );
+        assert!(graph.get_dependencies(ui_test_id).contains(&root_setup_id));
+
+        let finder = AffectedTestFinder::new(&graph);
+        let affected = finder.find_affected(&ChangeSet {
+            modified: vec![PathBuf::from("jest.setup.ts")],
+            ..Default::default()
+        });
+        assert!(affected.tests.contains(&PathBuf::from("src/app.spec.ts")));
+        assert!(
+            affected
+                .tests
+                .contains(&PathBuf::from("packages/ui/src/btn.spec.ts"))
+        );
+    }
+
+    #[test]
+    fn test_adapter_package_json_jest_and_vitest_setup_files() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("packages/web/src")).unwrap();
+        fs::create_dir_all(root.join("packages/plain/src")).unwrap();
+
+        fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "root-app",
+                "jest": {
+                    "setupFilesAfterEnv": ["<rootDir>/jest.setup.ts"]
+                },
+                "otherTool": {
+                    "setupFiles": ["./ignored.setup.ts"]
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(root.join("jest.setup.ts"), "export {};").unwrap();
+        fs::write(root.join("ignored.setup.ts"), "export {};").unwrap();
+        fs::write(root.join("src/app.spec.ts"), "describe('app', () => {});").unwrap();
+
+        fs::write(
+            root.join("packages/web/package.json"),
+            r#"{
+                "name": "@acme/web",
+                "vitest": {
+                    "setupFiles": ["./vitest.setup.ts"]
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(root.join("packages/web/vitest.setup.ts"), "export {};").unwrap();
+        fs::write(
+            root.join("packages/web/src/web.spec.ts"),
+            "describe('web', () => {});",
+        )
+        .unwrap();
+
+        fs::write(
+            root.join("packages/plain/package.json"),
+            r#"{"name": "@acme/plain"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("packages/plain/src/plain.spec.ts"),
+            "describe('plain', () => {});",
+        )
+        .unwrap();
+
+        let config = Config::default();
+        let graph = GraphBuilder::new(root.to_path_buf(), config.clone())
+            .build()
+            .unwrap();
+
+        let jest_setup_id = graph.get_file_id(Path::new("jest.setup.ts")).unwrap();
+        let ignored_setup_id = graph.get_file_id(Path::new("ignored.setup.ts")).unwrap();
+        let web_setup_id = graph
+            .get_file_id(Path::new("packages/web/vitest.setup.ts"))
+            .unwrap();
+        let app_test_id = graph.get_file_id(Path::new("src/app.spec.ts")).unwrap();
+        let web_test_id = graph
+            .get_file_id(Path::new("packages/web/src/web.spec.ts"))
+            .unwrap();
+
+        assert!(
+            graph
+                .get_dependencies_with_edges(app_test_id)
+                .iter()
+                .any(|(id, data)| *id == jest_setup_id && data.kind == EdgeKind::Framework)
+        );
+        assert!(
+            !graph
+                .get_dependencies(app_test_id)
+                .contains(&ignored_setup_id)
+        );
+        assert!(!graph.get_dependencies(app_test_id).contains(&web_setup_id));
+
+        assert!(
+            graph
+                .get_dependencies_with_edges(web_test_id)
+                .iter()
+                .any(|(id, data)| *id == web_setup_id && data.kind == EdgeKind::Framework)
+        );
+        assert!(graph.get_dependencies(web_test_id).contains(&jest_setup_id));
+    }
+
+    #[test]
+    fn test_apply_framework_edges_for_parsed_uses_angular_assets_without_reading_other_ts_files() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        fs::create_dir_all(root.join("src/app")).unwrap();
+        // `app.component.ts` on disk intentionally lacks `@Component` to prove edges come from `angular_assets`.
+        fs::write(root.join("src/app/app.component.ts"), "export class App {}").unwrap();
+        fs::write(root.join("src/app/app.component.html"), "<div>App</div>").unwrap();
+        fs::write(root.join("src/app/app.component.scss"), ".app {}").unwrap();
+
+        // `other.component.ts` on disk DOES have `@Component`, proving `Some(&angular_assets)` does NOT scan disk `.ts` files.
+        fs::write(
+            root.join("src/app/other.component.ts"),
+            r#"
+import { Component } from '@angular/core';
+@Component({ selector: 'app-other', templateUrl: './other.component.html' })
+export class OtherComponent {}
+"#,
+        )
+        .unwrap();
+        fs::write(root.join("src/app/other.component.html"), "<p>Other</p>").unwrap();
+
+        let config = Config::default();
+        let resolver = PathResolver::with_extensions(
+            root.to_path_buf(),
+            config.extensions.clone(),
+            config.asset_extensions.clone(),
+        );
+
+        let mut graph = DependencyGraph::new();
+        let app_id = graph.add_file(PathBuf::from("src/app/app.component.ts"), false);
+        let other_id = graph.add_file(PathBuf::from("src/app/other.component.ts"), false);
+
+        let mut angular_assets = HashMap::new();
+        angular_assets.insert(
+            PathBuf::from("src/app/app.component.ts"),
+            vec![
+                "./app.component.html".to_string(),
+                "./app.component.scss".to_string(),
+            ],
+        );
+
+        let added = apply_framework_edges_for_parsed(
+            root,
+            &config,
+            &mut graph,
+            &resolver,
+            Some(&angular_assets),
+        );
+        assert_eq!(added, 2);
+
+        let html_id = graph
+            .get_file_id(Path::new("src/app/app.component.html"))
+            .unwrap();
+        let scss_id = graph
+            .get_file_id(Path::new("src/app/app.component.scss"))
+            .unwrap();
+        assert!(
+            graph
+                .get_dependencies_with_edges(app_id)
+                .iter()
+                .any(|(id, data)| *id == html_id && data.kind == EdgeKind::Asset)
+        );
+        assert!(
+            graph
+                .get_dependencies_with_edges(app_id)
+                .iter()
+                .any(|(id, data)| *id == scss_id && data.kind == EdgeKind::Asset)
+        );
+        assert!(
+            graph
+                .get_file_id(Path::new("src/app/other.component.html"))
+                .is_none(),
+            "Some(&angular_assets) should not scan other .ts files on disk"
+        );
+
+        // Passing None preserves the fallback disk scan for legacy callers.
+        let fallback_added =
+            apply_framework_edges_for_parsed(root, &config, &mut graph, &resolver, None);
+        assert_eq!(fallback_added, 1);
+        let other_html_id = graph
+            .get_file_id(Path::new("src/app/other.component.html"))
+            .unwrap();
+        assert!(
+            graph
+                .get_dependencies_with_edges(other_id)
+                .iter()
+                .any(|(id, data)| *id == other_html_id && data.kind == EdgeKind::Asset)
+        );
+    }
+
+    #[test]
+    fn test_apply_framework_edges_incremental_fast_path_and_selective_triggers() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        fs::create_dir_all(root.join("src/__snapshots__")).unwrap();
+        fs::create_dir_all(root.join("src/widget")).unwrap();
+
+        fs::write(root.join("src/mod_0.ts"), "export const x = 1;").unwrap();
+        fs::write(root.join("src/foo.spec.ts"), "describe('foo', () => {});").unwrap();
+        fs::write(
+            root.join("src/__snapshots__/foo.spec.ts.snap"),
+            "exports[`foo 1`] = `\"ok\"`;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("vite.config.ts"),
+            "export default { test: { setupFiles: ['./jest.setup.ts'] } };",
+        )
+        .unwrap();
+        fs::write(root.join("jest.setup.ts"), "export {};").unwrap();
+        fs::write(
+            root.join("src/widget/widget.component.ts"),
+            "export class Widget {}",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/widget/widget.component.html"),
+            "<div>Widget</div>",
+        )
+        .unwrap();
+
+        let config = Config::default();
+        let resolver = PathResolver::with_extensions(
+            root.to_path_buf(),
+            config.extensions.clone(),
+            config.asset_extensions.clone(),
+        );
+
+        let mut graph = DependencyGraph::new();
+        graph.add_file(PathBuf::from("src/mod_0.ts"), false);
+        let foo_test_id = graph.add_file(PathBuf::from("src/foo.spec.ts"), true);
+        let setup_id = graph.add_file(PathBuf::from("jest.setup.ts"), false);
+        let widget_id = graph.add_file(PathBuf::from("src/widget/widget.component.ts"), false);
+
+        // 1. Normal source edit skips the WalkBuilder directory walk completely.
+        let added_normal = apply_framework_edges_incremental(
+            root,
+            &config,
+            &mut graph,
+            &resolver,
+            &[PathBuf::from("src/mod_0.ts")],
+            &HashMap::new(),
+        );
+        assert_eq!(added_normal, 0);
+        assert!(
+            graph
+                .get_file_id(Path::new("src/__snapshots__/foo.spec.ts.snap"))
+                .is_none()
+        );
+        assert!(!graph.get_dependencies(foo_test_id).contains(&setup_id));
+
+        // 2. Angular asset entries are still applied even when directory walk is skipped.
+        let mut angular_assets = HashMap::new();
+        angular_assets.insert(
+            PathBuf::from("src/widget/widget.component.ts"),
+            vec!["./widget.component.html".to_string()],
+        );
+        let added_ng = apply_framework_edges_incremental(
+            root,
+            &config,
+            &mut graph,
+            &resolver,
+            &[PathBuf::from("src/mod_0.ts")],
+            &angular_assets,
+        );
+        assert_eq!(added_ng, 1);
+        let widget_html_id = graph
+            .get_file_id(Path::new("src/widget/widget.component.html"))
+            .unwrap();
+        assert!(
+            graph
+                .get_dependencies_with_edges(widget_id)
+                .iter()
+                .any(|(id, data)| *id == widget_html_id && data.kind == EdgeKind::Asset)
+        );
+        assert!(
+            graph
+                .get_file_id(Path::new("src/__snapshots__/foo.spec.ts.snap"))
+                .is_none()
+        );
+
+        // 3. Touching a `.snap` file triggers snapshot matching only (not test configs).
+        let added_snap = apply_framework_edges_incremental(
+            root,
+            &config,
+            &mut graph,
+            &resolver,
+            &[PathBuf::from("src/__snapshots__/foo.spec.ts.snap")],
+            &HashMap::new(),
+        );
+        assert_eq!(added_snap, 1);
+        let snap_id = graph
+            .get_file_id(Path::new("src/__snapshots__/foo.spec.ts.snap"))
+            .unwrap();
+        assert!(
+            graph
+                .get_dependencies_with_edges(foo_test_id)
+                .iter()
+                .any(|(id, data)| *id == snap_id && data.kind == EdgeKind::Framework)
+        );
+        assert!(!graph.get_dependencies(foo_test_id).contains(&setup_id));
+
+        // 4. Touching `vite.config.ts` triggers test config setupFiles matching.
+        let added_vite = apply_framework_edges_incremental(
+            root,
+            &config,
+            &mut graph,
+            &resolver,
+            &[PathBuf::from("vite.config.ts")],
+            &HashMap::new(),
+        );
+        assert_eq!(added_vite, 1);
+        assert!(
+            graph
+                .get_dependencies_with_edges(foo_test_id)
+                .iter()
+                .any(|(id, data)| *id == setup_id && data.kind == EdgeKind::Framework)
         );
     }
 }

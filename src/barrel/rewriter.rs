@@ -57,10 +57,17 @@ struct DefaultSpec {
     is_type: bool,
 }
 
+#[derive(Debug, Clone)]
+struct NamespaceSpec {
+    local: String,
+    is_type: bool,
+}
+
 #[derive(Debug, Default)]
 struct TargetImportGroup {
     defaults: Vec<DefaultSpec>,
     named: Vec<NamedSpec>,
+    namespaces: Vec<NamespaceSpec>,
 }
 
 struct PlannedEdit {
@@ -209,25 +216,33 @@ impl BarrelRewriter {
                                 let rel_import = compute_relative_import(
                                     &file_rel,
                                     &leaf_norm,
+                                    &raw_specifier,
                                     &abs_file_path,
                                     resolver,
                                 );
                                 let group = moved_groups.entry(rel_import).or_default();
-                                let target_export_name = export_source
-                                    .original_name
-                                    .as_deref()
-                                    .unwrap_or(&imported_name);
-                                if target_export_name == "default" {
-                                    group.defaults.push(DefaultSpec {
+                                if export_source.is_namespace {
+                                    group.namespaces.push(NamespaceSpec {
                                         local: local_name,
                                         is_type,
                                     });
                                 } else {
-                                    group.named.push(NamedSpec {
-                                        imported: target_export_name.to_string(),
-                                        local: local_name,
-                                        is_type,
-                                    });
+                                    let target_export_name = export_source
+                                        .original_name
+                                        .as_deref()
+                                        .unwrap_or(&imported_name);
+                                    if target_export_name == "default" {
+                                        group.defaults.push(DefaultSpec {
+                                            local: local_name,
+                                            is_type,
+                                        });
+                                    } else {
+                                        group.named.push(NamedSpec {
+                                            imported: target_export_name.to_string(),
+                                            local: local_name,
+                                            is_type,
+                                        });
+                                    }
                                 }
                                 moved_count += 1;
                                 continue;
@@ -251,23 +266,31 @@ impl BarrelRewriter {
                                 let rel_import = compute_relative_import(
                                     &file_rel,
                                     &leaf_norm,
+                                    &raw_specifier,
                                     &abs_file_path,
                                     resolver,
                                 );
                                 let group = moved_groups.entry(rel_import).or_default();
-                                match export_source.original_name.as_deref() {
-                                    None | Some("default") => {
-                                        group.defaults.push(DefaultSpec {
-                                            local: local_name,
-                                            is_type,
-                                        });
-                                    }
-                                    Some(orig) => {
-                                        group.named.push(NamedSpec {
-                                            imported: orig.to_string(),
-                                            local: local_name,
-                                            is_type,
-                                        });
+                                if export_source.is_namespace {
+                                    group.namespaces.push(NamespaceSpec {
+                                        local: local_name,
+                                        is_type,
+                                    });
+                                } else {
+                                    match export_source.original_name.as_deref() {
+                                        None | Some("default") => {
+                                            group.defaults.push(DefaultSpec {
+                                                local: local_name,
+                                                is_type,
+                                            });
+                                        }
+                                        Some(orig) => {
+                                            group.named.push(NamedSpec {
+                                                imported: orig.to_string(),
+                                                local: local_name,
+                                                is_type,
+                                            });
+                                        }
                                     }
                                 }
                                 moved_count += 1;
@@ -297,7 +320,10 @@ impl BarrelRewriter {
                     semicolon,
                 ));
             }
-            if !remaining.defaults.is_empty() || !remaining.named.is_empty() {
+            if !remaining.defaults.is_empty()
+                || !remaining.named.is_empty()
+                || !remaining.namespaces.is_empty()
+            {
                 rewritten_imports.extend(format_import_group(
                     &remaining,
                     &raw_specifier,
@@ -497,6 +523,20 @@ fn format_import_group(
         }
     }
 
+    for ns in &group.namespaces {
+        if ns.is_type {
+            lines.push(format!(
+                "import type * as {} from {quote}{module_specifier}{quote}{semicolon}",
+                ns.local
+            ));
+        } else {
+            lines.push(format!(
+                "import * as {} from {quote}{module_specifier}{quote}{semicolon}",
+                ns.local
+            ));
+        }
+    }
+
     lines
 }
 
@@ -531,9 +571,17 @@ fn is_valid_js_identifier(name: &str) -> bool {
     chars.all(|c| !c.is_ascii() || c.is_ascii_alphanumeric() || c == '_' || c == '$')
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportExtensionStyle {
+    Strip,
+    JsRuntime,
+    PreserveTs,
+}
+
 fn compute_relative_import(
     file_rel: &Path,
     leaf_rel: &Path,
+    raw_specifier: &str,
     abs_file_path: &Path,
     resolver: &PathResolver,
 ) -> String {
@@ -550,28 +598,97 @@ fn compute_relative_import(
     let up_count = from_parts.len().saturating_sub(common_len);
     let mut tail: Vec<String> = to_parts[common_len..].to_vec();
 
-    if let Some(last) = tail.last_mut() {
-        *last = strip_js_ts_extension(last).to_string();
-    }
+    match detect_import_extension_style(raw_specifier) {
+        ImportExtensionStyle::JsRuntime => {
+            if let Some(last) = tail.last_mut() {
+                *last = map_to_js_runtime_extension(last);
+            }
+            build_relative_specifier(up_count, &tail)
+        }
+        ImportExtensionStyle::PreserveTs => build_relative_specifier(up_count, &tail),
+        ImportExtensionStyle::Strip => {
+            if let Some(last) = tail.last_mut() {
+                *last = strip_js_ts_extension(last).to_string();
+            }
 
-    let full_specifier = build_relative_specifier(up_count, &tail);
+            let full_specifier = build_relative_specifier(up_count, &tail);
 
-    if tail.len() > 1 && tail.last().is_some_and(|seg| seg == "index") {
-        let shortened_tail = &tail[..tail.len() - 1];
-        let shortened_specifier = build_relative_specifier(up_count, shortened_tail);
+            if tail.len() > 1 && tail.last().is_some_and(|seg| seg == "index") {
+                let shortened_tail = &tail[..tail.len() - 1];
+                let shortened_specifier = build_relative_specifier(up_count, shortened_tail);
 
-        // Only strip trailing `/index` when it does not collide with a sibling file of the same stem.
-        let collides = matches!(
-            resolver.resolve_outcome(abs_file_path, &shortened_specifier),
-            ResolveOutcome::Internal(resolved)
-                if DependencyGraph::normalize_rel_path(&resolved) != leaf_rel
-        );
-        if !collides {
-            return shortened_specifier;
+                // Only strip trailing `/index` when it does not collide with a sibling file of the same stem.
+                let collides = matches!(
+                    resolver.resolve_outcome(abs_file_path, &shortened_specifier),
+                    ResolveOutcome::Internal(resolved)
+                        if DependencyGraph::normalize_rel_path(&resolved) != leaf_rel
+                );
+                if !collides {
+                    return shortened_specifier;
+                }
+            }
+
+            full_specifier
         }
     }
+}
 
-    full_specifier
+fn strip_query_and_hash(specifier: &str) -> &str {
+    // Preserve leading '#' for Node.js subpath imports (e.g., `#components/index.js`).
+    let search_start = usize::from(specifier.starts_with('#'));
+    match specifier[search_start..].find(['?', '#']) {
+        Some(offset) => &specifier[..search_start + offset],
+        None => specifier,
+    }
+}
+
+fn detect_import_extension_style(raw_specifier: &str) -> ImportExtensionStyle {
+    let cleaned = strip_query_and_hash(raw_specifier);
+    let last_segment = cleaned.rsplit('/').next().unwrap_or(cleaned);
+    let lower = last_segment.to_ascii_lowercase();
+
+    const JS_EXTS: &[&str] = &[".js", ".jsx", ".mjs", ".cjs"];
+    if JS_EXTS
+        .iter()
+        .any(|ext| lower.ends_with(ext) && last_segment.len() > ext.len())
+    {
+        return ImportExtensionStyle::JsRuntime;
+    }
+
+    const TS_EXTS: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".ts", ".tsx", ".mts", ".cts"];
+    if TS_EXTS
+        .iter()
+        .any(|ext| lower.ends_with(ext) && last_segment.len() > ext.len())
+    {
+        return ImportExtensionStyle::PreserveTs;
+    }
+
+    ImportExtensionStyle::Strip
+}
+
+fn map_to_js_runtime_extension(filename: &str) -> String {
+    const MAPPINGS: &[(&str, &str)] = &[
+        (".d.mts", ".mjs"),
+        (".d.cts", ".cjs"),
+        (".d.ts", ".js"),
+        (".mts", ".mjs"),
+        (".mjs", ".mjs"),
+        (".cts", ".cjs"),
+        (".cjs", ".cjs"),
+        (".tsx", ".js"),
+        (".ts", ".js"),
+        (".jsx", ".js"),
+        (".js", ".js"),
+    ];
+
+    let lower = filename.to_ascii_lowercase();
+    for (src_ext, dst_ext) in MAPPINGS {
+        if lower.ends_with(src_ext) && filename.len() > src_ext.len() {
+            let stem = &filename[..filename.len() - src_ext.len()];
+            return format!("{stem}{dst_ext}");
+        }
+    }
+    filename.to_string()
 }
 
 fn build_relative_specifier(up_count: usize, tail: &[String]) -> String {
@@ -1153,5 +1270,205 @@ export const Local = 0;
         let ok_violations =
             BarrelRewriter::check_barrels(root, &config, &graph, resolver, &mut analyzer, 4);
         assert!(ok_violations.is_empty());
+    }
+
+    #[test]
+    fn test_rewrite_namespace_reexports_to_valid_namespace_imports() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        write_file(root, "src/a.ts", "export const helper = () => 1;\n");
+        write_file(
+            root,
+            "src/b1/index.ts",
+            "\
+export * as utils from '../a';
+import * as ns from '../a';
+export { ns };
+",
+        );
+        write_file(
+            root,
+            "src/b2/index.ts",
+            "\
+import * as ns from '../a';
+export default ns;
+",
+        );
+
+        let (resolver, mut analyzer) = setup_resolver_and_analyzer(root);
+
+        // `export * as utils from '../a'` -> `import * as utils from './a';`
+        let res1 = BarrelRewriter::rewrite_file(
+            Path::new("src/App.ts"),
+            "import { utils } from './b1';\n",
+            root,
+            &resolver,
+            &mut analyzer,
+        );
+        assert_eq!(res1.rewritten, "import * as utils from './a';\n");
+
+        // Aliased `import { utils as U }` -> `import * as U from './a';`
+        let res2 = BarrelRewriter::rewrite_file(
+            Path::new("src/App.ts"),
+            "import { utils as U } from './b1';\n",
+            root,
+            &resolver,
+            &mut analyzer,
+        );
+        assert_eq!(res2.rewritten, "import * as U from './a';\n");
+
+        // Type-only `import type { utils }` and inline `import { type utils }` -> `import type * as utils from './a';`
+        let res3 = BarrelRewriter::rewrite_file(
+            Path::new("src/App.ts"),
+            "import type { utils } from './b1';\n",
+            root,
+            &resolver,
+            &mut analyzer,
+        );
+        assert_eq!(res3.rewritten, "import type * as utils from './a';\n");
+
+        let res3_inline = BarrelRewriter::rewrite_file(
+            Path::new("src/App.ts"),
+            "import { type utils as TypeU } from './b1';\n",
+            root,
+            &resolver,
+            &mut analyzer,
+        );
+        assert_eq!(
+            res3_inline.rewritten,
+            "import type * as TypeU from './a';\n"
+        );
+
+        // `import * as ns from '../a'; export { ns };` -> `import * as ns from './a';`
+        let res4 = BarrelRewriter::rewrite_file(
+            Path::new("src/App.ts"),
+            "import { ns } from './b1';\n",
+            root,
+            &resolver,
+            &mut analyzer,
+        );
+        assert_eq!(res4.rewritten, "import * as ns from './a';\n");
+
+        // Default export of namespace import (`import * as ns from '../a'; export default ns;`)
+        let res5 = BarrelRewriter::rewrite_file(
+            Path::new("src/App.ts"),
+            "import defaultNs from './b2';\n",
+            root,
+            &resolver,
+            &mut analyzer,
+        );
+        assert_eq!(res5.rewritten, "import * as defaultNs from './a';\n");
+
+        let res5_type = BarrelRewriter::rewrite_file(
+            Path::new("src/App.ts"),
+            "import type defaultNs from './b2';\n",
+            root,
+            &resolver,
+            &mut analyzer,
+        );
+        assert_eq!(
+            res5_type.rewritten,
+            "import type * as defaultNs from './a';\n"
+        );
+    }
+
+    #[test]
+    fn test_rewrite_preserves_explicit_esm_and_ts_extensions() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        write_file(
+            root,
+            "src/barrel/button.ts",
+            "export const Button = () => null;\n",
+        );
+        write_file(
+            root,
+            "src/barrel/widget.tsx",
+            "export const Widget = () => null;\n",
+        );
+        write_file(
+            root,
+            "src/barrel/esm.mts",
+            "export const esmFn = () => 1;\n",
+        );
+        write_file(
+            root,
+            "src/barrel/cjs.cts",
+            "export const cjsFn = () => 2;\n",
+        );
+        write_file(root, "src/sub/index.ts", "export const SubVal = 3;\n");
+        write_file(
+            root,
+            "src/barrel/index.ts",
+            "\
+export { Button } from './button.js';
+export { Widget } from './widget.js';
+export { esmFn } from './esm.mjs';
+export { cjsFn } from './cjs.cjs';
+export { SubVal } from '../sub/index.js';
+",
+        );
+
+        let (resolver, mut analyzer) = setup_resolver_and_analyzer(root);
+
+        // NodeNext ESM `.js` specifier maps `.ts`/`.tsx` -> `.js`, `.mts` -> `.mjs`, `.cts` -> `.cjs`,
+        // and does NOT strip `/index.js`.
+        let js_src = "import { Button, Widget, esmFn, cjsFn, SubVal } from './barrel/index.js';\n";
+        let js_res = BarrelRewriter::rewrite_file(
+            Path::new("src/app.ts"),
+            js_src,
+            root,
+            &resolver,
+            &mut analyzer,
+        );
+        assert!(js_res.has_changes());
+        assert_eq!(
+            js_res.rewritten,
+            "\
+import { Button } from './barrel/button.js';
+import { cjsFn } from './barrel/cjs.cjs';
+import { esmFn } from './barrel/esm.mjs';
+import { Widget } from './barrel/widget.js';
+import { SubVal } from './sub/index.js';
+"
+        );
+
+        // Explicit `.ts` specifier (`allowImportingTsExtensions`) preserves exact TS extensions
+        // and does NOT strip `/index.ts`.
+        let ts_src = "import { Button, Widget, esmFn, cjsFn, SubVal } from './barrel/index.ts';\n";
+        let ts_res = BarrelRewriter::rewrite_file(
+            Path::new("src/app.ts"),
+            ts_src,
+            root,
+            &resolver,
+            &mut analyzer,
+        );
+        assert!(ts_res.has_changes());
+        assert_eq!(
+            ts_res.rewritten,
+            "\
+import { Button } from './barrel/button.ts';
+import { cjsFn } from './barrel/cjs.cts';
+import { esmFn } from './barrel/esm.mts';
+import { Widget } from './barrel/widget.tsx';
+import { SubVal } from './sub/index.ts';
+"
+        );
+
+        // Query suffix after `.js` still preserves JS runtime extension.
+        let query_src = "import { Button } from './barrel/index.js?v=1';\n";
+        let query_res = BarrelRewriter::rewrite_file(
+            Path::new("src/app.ts"),
+            query_src,
+            root,
+            &resolver,
+            &mut analyzer,
+        );
+        assert_eq!(
+            query_res.rewritten,
+            "import { Button } from './barrel/button.js';\n"
+        );
     }
 }

@@ -140,6 +140,10 @@ struct AffectedArgs {
     #[arg(long, conflicts_with = "exec")]
     run_workspace_runners: bool,
 
+    /// Allow --run-workspace-runners to succeed even when some affected tests do not match any configured runner
+    #[arg(long)]
+    allow_unmatched_runners: bool,
+
     /// Print verbose diagnostics to stderr
     #[arg(long)]
     verbose: bool,
@@ -294,6 +298,10 @@ struct VerifyArgs {
     /// Path to runtime coverage map JSON (or V8 coverage dir) to merge runtime-only edges
     #[arg(long, value_name = "PATH")]
     coverage_map: Option<PathBuf>,
+
+    /// Allow verify to succeed when the baseline contains zero test files
+    #[arg(long)]
+    allow_empty_baseline: bool,
 
     /// Output format: text or json
     #[arg(short, long, default_value = "text", value_name = "FMT")]
@@ -650,6 +658,7 @@ struct PreparedAffected {
     trigger_reason: Option<String>,
     top_drivers: Vec<(PathBuf, usize)>,
     packages: Vec<String>,
+    workspaces: Vec<workspace::WorkspacePackage>,
 }
 
 struct EvaluatedWhy {
@@ -742,8 +751,13 @@ fn load_graph_with_builder(
                         update.updated_count,
                         update.deleted_dependents.len()
                     );
+                    if update.metadata_refreshed && update.updated_count == 0 {
+                        eprintln!("Refreshed file metadata in cache (content unchanged)");
+                    }
                 }
-                if (update.updated_count > 0 || !update.deleted_dependents.is_empty())
+                if (update.updated_count > 0
+                    || !update.deleted_dependents.is_empty()
+                    || update.metadata_refreshed)
                     && let Err(e) = cache.save(&g)
                     && verbose
                 {
@@ -1307,6 +1321,7 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
         trigger_reason: result.trigger_reason,
         top_drivers,
         packages,
+        workspaces,
     })
 }
 
@@ -1325,39 +1340,345 @@ fn format_affected_markdown(prepared: &PreparedAffected) -> String {
     )
 }
 
-fn execute_workspace_runners(
-    raw_tests: &[PathBuf],
-    runners: &HashMap<String, String>,
+const MAX_UNMATCHED_RUNNER_SAMPLES: usize = 10;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct WorkspaceRunnerOptions {
     fail_fast: bool,
     batch_size: Option<usize>,
     absolute: bool,
+    allow_unmatched_runners: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RunnerTestPaths {
+    default_path: PathBuf,
+    rel_path: PathBuf,
+    abs_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PlaceholderCounts {
+    default_count: usize,
+    rel_count: usize,
+    abs_count: usize,
+    base_len: usize,
+}
+
+fn count_runner_placeholders(template: &str) -> PlaceholderCounts {
+    let mut counts = PlaceholderCounts::default();
+    let mut rest = template;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{}") {
+            counts.default_count += 1;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{rel}") {
+            counts.rel_count += 1;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{abs}") {
+            counts.abs_count += 1;
+            rest = after;
+        } else {
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            counts.base_len += ch.len_utf8();
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    counts
+}
+
+fn template_has_runner_placeholder(template: &str) -> bool {
+    let counts = count_runner_placeholders(template);
+    counts.default_count > 0 || counts.rel_count > 0 || counts.abs_count > 0
+}
+
+fn expand_runner_template(
+    template: &str,
+    quoted_default: &str,
+    quoted_rel: &str,
+    quoted_abs: &str,
+) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{}") {
+            out.push_str(quoted_default);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{rel}") {
+            out.push_str(quoted_rel);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{abs}") {
+            out.push_str(quoted_abs);
+            rest = after;
+        } else {
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+fn chunk_runner_entries(
+    entries: &[RunnerTestPaths],
+    cmd_template: &str,
+    max_files_per_chunk: Option<usize>,
+    max_cmd_len: usize,
+) -> Vec<Vec<RunnerTestPaths>> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    let counts = count_runner_placeholders(cmd_template);
+    let mut chunks = Vec::new();
+    let mut current: Vec<RunnerTestPaths> = Vec::new();
+    let mut current_default_len = 0usize;
+    let mut current_rel_len = 0usize;
+    let mut current_abs_len = 0usize;
+
+    for entry in entries {
+        let d_len = if counts.default_count > 0 {
+            OutputFormatter::format_paths_quoted(std::slice::from_ref(&entry.default_path)).len()
+        } else {
+            0
+        };
+        let r_len = if counts.rel_count > 0 {
+            OutputFormatter::format_paths_quoted(std::slice::from_ref(&entry.rel_path)).len()
+        } else {
+            0
+        };
+        let a_len = if counts.abs_count > 0 {
+            OutputFormatter::format_paths_quoted(std::slice::from_ref(&entry.abs_path)).len()
+        } else {
+            0
+        };
+
+        let next_default_len = if current.is_empty() {
+            d_len
+        } else {
+            current_default_len + usize::from(counts.default_count > 0) + d_len
+        };
+        let next_rel_len = if current.is_empty() {
+            r_len
+        } else {
+            current_rel_len + usize::from(counts.rel_count > 0) + r_len
+        };
+        let next_abs_len = if current.is_empty() {
+            a_len
+        } else {
+            current_abs_len + usize::from(counts.abs_count > 0) + a_len
+        };
+
+        let next_cmd_len = counts.base_len
+            + counts.default_count * next_default_len
+            + counts.rel_count * next_rel_len
+            + counts.abs_count * next_abs_len;
+
+        let exceeds_count = max_files_per_chunk.is_some_and(|max| current.len() >= max);
+        let exceeds_len = next_cmd_len > max_cmd_len;
+
+        if !current.is_empty() && (exceeds_count || exceeds_len) {
+            chunks.push(std::mem::take(&mut current));
+            current.push(entry.clone());
+            current_default_len = d_len;
+            current_rel_len = r_len;
+            current_abs_len = a_len;
+        } else {
+            current.push(entry.clone());
+            current_default_len = next_default_len;
+            current_rel_len = next_rel_len;
+            current_abs_len = next_abs_len;
+        }
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    chunks
+}
+
+fn execute_runner_group(
+    group: &workspace::RunnerGroup,
+    workspaces: &[workspace::WorkspacePackage],
+    options: WorkspaceRunnerOptions,
     root: &Path,
 ) -> Result<ExitCode> {
-    if batch_size == Some(0) {
+    let counts = count_runner_placeholders(&group.command_template);
+    if counts.default_count == 0 && counts.rel_count == 0 && counts.abs_count == 0 {
+        bail!(
+            "Workspace runner command for '{}' must contain at least one placeholder: '{{}}', '{{rel}}', or '{{abs}}'",
+            group.pattern
+        );
+    }
+
+    let entries: Vec<RunnerTestPaths> = group
+        .tests
+        .iter()
+        .map(|test| {
+            let abs_path = if test.is_absolute() {
+                test.clone()
+            } else {
+                root.join(test)
+            };
+            let default_path = if options.absolute {
+                abs_path.clone()
+            } else {
+                test.clone()
+            };
+            let rel_path = workspace::relativize_test_for_runner(test, &group.pattern, workspaces);
+            RunnerTestPaths {
+                default_path,
+                rel_path,
+                abs_path,
+            }
+        })
+        .collect();
+
+    let max_per_chunk = if let Some(n) = options.batch_size {
+        Some(n)
+    } else if options.fail_fast {
+        eprintln!(
+            "Warning: --fail-fast without --batch-size spawns one command per file; pass --batch-size or a test-runner bail flag for faster execution."
+        );
+        Some(1)
+    } else {
+        None
+    };
+
+    let chunks = chunk_runner_entries(
+        &entries,
+        &group.command_template,
+        max_per_chunk,
+        MAX_CMD_LEN,
+    );
+    let total_chunks = chunks.len();
+    let mut first_failure: Option<ExitCode> = None;
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let quoted_default = if counts.default_count > 0 {
+            let paths: Vec<PathBuf> = chunk.iter().map(|e| e.default_path.clone()).collect();
+            OutputFormatter::format_paths_quoted(&paths)
+        } else {
+            String::new()
+        };
+        let quoted_rel = if counts.rel_count > 0 {
+            let paths: Vec<PathBuf> = chunk.iter().map(|e| e.rel_path.clone()).collect();
+            OutputFormatter::format_paths_quoted(&paths)
+        } else {
+            String::new()
+        };
+        let quoted_abs = if counts.abs_count > 0 {
+            let paths: Vec<PathBuf> = chunk.iter().map(|e| e.abs_path.clone()).collect();
+            OutputFormatter::format_paths_quoted(&paths)
+        } else {
+            String::new()
+        };
+
+        let cmd_str = expand_runner_template(
+            &group.command_template,
+            &quoted_default,
+            &quoted_rel,
+            &quoted_abs,
+        );
+
+        if total_chunks > 1 {
+            eprintln!("Running batch {}/{}: {}", idx + 1, total_chunks, cmd_str);
+        } else {
+            eprintln!("Running: {cmd_str}");
+        }
+
+        let status = run_shell_command(&cmd_str, root)?;
+        if !status.success() {
+            let code = exit_code_from_status(status);
+            if options.fail_fast || total_chunks == 1 {
+                if options.fail_fast && total_chunks > 1 {
+                    eprintln!("Test failed, stopping (--fail-fast)");
+                }
+                return Ok(code);
+            }
+            if first_failure.is_none() {
+                first_failure = Some(code);
+            }
+        }
+    }
+
+    Ok(first_failure.unwrap_or(ExitCode::SUCCESS))
+}
+
+fn execute_workspace_runners(
+    raw_tests: &[PathBuf],
+    runners: &HashMap<String, String>,
+    workspaces: &[workspace::WorkspacePackage],
+    options: WorkspaceRunnerOptions,
+    root: &Path,
+) -> Result<ExitCode> {
+    if options.batch_size == Some(0) {
         bail!("--batch-size must be greater than 0");
     }
+
+    let (groups, unmatched) =
+        workspace::try_group_tests_by_runner(raw_tests, runners).map_err(anyhow::Error::msg)?;
 
     if raw_tests.is_empty() {
         eprintln!("No affected tests found.");
         return Ok(ExitCode::SUCCESS);
     }
 
-    let (groups, unmatched) = workspace::group_tests_by_runner(raw_tests, runners);
-
-    if groups.is_empty() {
-        if !unmatched.is_empty() {
+    if runners.is_empty() {
+        if !options.allow_unmatched_runners {
             eprintln!(
-                "Warning: No configured workspace runners matched {} affected test(s):",
-                unmatched.len()
+                "Error: No workspace runners configured in .scopetestrc.json (\"runners\") for {} affected test(s):",
+                raw_tests.len()
             );
-            for test in &unmatched {
+            for test in raw_tests.iter().take(MAX_UNMATCHED_RUNNER_SAMPLES) {
                 eprintln!("  - {}", test.display());
             }
+            if raw_tests.len() > MAX_UNMATCHED_RUNNER_SAMPLES {
+                eprintln!(
+                    "  ... and {} more",
+                    raw_tests.len() - MAX_UNMATCHED_RUNNER_SAMPLES
+                );
+            }
+            eprintln!(
+                "Configure matching \"runners\" patterns or pass --allow-unmatched-runners to ignore unmatched tests."
+            );
+            return Ok(ExitCode::FAILURE);
+        }
+        eprintln!(
+            "Warning: No workspace runners configured for {} affected test(s):",
+            raw_tests.len()
+        );
+        for test in raw_tests {
+            eprintln!("  - {}", test.display());
         }
         return Ok(ExitCode::SUCCESS);
     }
 
     if !unmatched.is_empty() {
+        if !options.allow_unmatched_runners {
+            eprintln!(
+                "Error: {} affected test(s) did not match any configured workspace runner:",
+                unmatched.len()
+            );
+            for test in unmatched.iter().take(MAX_UNMATCHED_RUNNER_SAMPLES) {
+                eprintln!("  - {}", test.display());
+            }
+            if unmatched.len() > MAX_UNMATCHED_RUNNER_SAMPLES {
+                eprintln!(
+                    "  ... and {} more",
+                    unmatched.len() - MAX_UNMATCHED_RUNNER_SAMPLES
+                );
+            }
+            eprintln!(
+                "Add matching \"runners\" patterns in .scopetestrc.json or pass --allow-unmatched-runners to continue anyway."
+            );
+            return Ok(ExitCode::FAILURE);
+        }
         eprintln!(
             "Warning: {} affected test(s) did not match any configured workspace runner:",
             unmatched.len()
@@ -1367,23 +1688,29 @@ fn execute_workspace_runners(
         }
     }
 
+    if groups.is_empty() {
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    for group in &groups {
+        if !template_has_runner_placeholder(&group.command_template) {
+            bail!(
+                "Workspace runner command for '{}' must contain at least one placeholder: '{{}}', '{{rel}}', or '{{abs}}'",
+                group.pattern
+            );
+        }
+    }
+
     let mut first_failure: Option<ExitCode> = None;
     for group in &groups {
-        let group_files = format_paths_for_output(&group.tests, root, absolute);
-        let cmd_template = if group.command_template.contains("{}") {
-            group.command_template.clone()
-        } else {
-            format!("{} {{}}", group.command_template)
-        };
         eprintln!(
             "Running workspace runner for '{}' ({} test(s))...",
             group.pattern,
-            group_files.len()
+            group.tests.len()
         );
-        let code =
-            execute_affected_command(&group_files, &cmd_template, fail_fast, batch_size, root)?;
+        let code = execute_runner_group(group, workspaces, options, root)?;
         if code != ExitCode::SUCCESS {
-            if fail_fast {
+            if options.fail_fast {
                 return Ok(code);
             }
             if first_failure.is_none() {
@@ -1422,9 +1749,13 @@ fn run_affected(args: &AffectedArgs) -> Result<ExitCode> {
         let code = execute_workspace_runners(
             &prepared.raw_tests,
             &prepared.config.runners,
-            args.fail_fast,
-            args.batch_size,
-            args.absolute,
+            &prepared.workspaces,
+            WorkspaceRunnerOptions {
+                fail_fast: args.fail_fast,
+                batch_size: args.batch_size,
+                absolute: args.absolute,
+                allow_unmatched_runners: args.allow_unmatched_runners,
+            },
             &prepared.root,
         )?;
         if args.timings {
@@ -2293,6 +2624,7 @@ fn evaluate_verify(args: &VerifyArgs) -> Result<VerifyReport> {
         coverage_map: args.coverage_map.clone(),
         packages: false,
         run_workspace_runners: false,
+        allow_unmatched_runners: false,
         verbose: false,
         timings: false,
     };
@@ -2326,7 +2658,18 @@ fn evaluate_verify(args: &VerifyArgs) -> Result<VerifyReport> {
         bail!("Either --baseline-file or --baseline-cmd must be provided");
     };
 
-    let baseline_tests = diagnostics::parse_baseline_tests(&prepared.root, &baseline_text);
+    let baseline_tests = diagnostics::parse_baseline_tests_strict(&prepared.root, &baseline_text)
+        .map_err(anyhow::Error::msg)?;
+    if baseline_tests.is_empty()
+        && !args.allow_empty_baseline
+        && (prepared.total_tests > 0 || !prepared.display_tests.is_empty())
+    {
+        bail!(
+            "Baseline parsed 0 test files (project has {} test file(s), {} predicted). Check that your baseline output is valid, or pass --allow-empty-baseline if zero baseline tests are genuinely expected.",
+            prepared.total_tests,
+            prepared.display_tests.len()
+        );
+    }
     Ok(diagnostics::verify_against_baseline(
         &prepared.root,
         &prepared.display_tests,
@@ -2428,6 +2771,7 @@ fn evaluate_impact(args: &ImpactArgs) -> Result<String> {
         coverage_map: args.coverage_map.clone(),
         packages: false,
         run_workspace_runners: false,
+        allow_unmatched_runners: false,
         verbose: false,
         timings: false,
     };
@@ -2814,6 +3158,7 @@ mod tests {
             coverage_map: None,
             packages: false,
             run_workspace_runners: false,
+            allow_unmatched_runners: false,
             verbose: false,
             timings: false,
         };
@@ -3195,6 +3540,7 @@ mod tests {
             coverage_map: None,
             packages: false,
             run_workspace_runners: false,
+            allow_unmatched_runners: false,
             verbose: false,
             timings: false,
         };
@@ -3307,6 +3653,7 @@ mod tests {
             ignore_type_imports: false,
             symbol_level: false,
             coverage_map: None,
+            allow_empty_baseline: false,
             format: "text".to_string(),
         };
         assert!(evaluate_verify(&verify_missing_baseline).is_err());
@@ -3906,6 +4253,7 @@ mod tests {
             coverage_map: None,
             packages: false,
             run_workspace_runners: false,
+            allow_unmatched_runners: false,
             verbose: false,
             timings: false,
         };
@@ -4011,24 +4359,42 @@ mod tests {
             "packages/web/**".to_string(),
             format!("printf 'web:%s\\n' {{}} >> \"{}\"", runner_log.display()),
         );
-        let code =
-            execute_workspace_runners(&prep_alpha2.raw_tests, &runners, false, None, false, &root)
-                .unwrap();
+        let code = execute_workspace_runners(
+            &prep_alpha2.raw_tests,
+            &runners,
+            &prep_alpha2.workspaces,
+            WorkspaceRunnerOptions::default(),
+            &root,
+        )
+        .unwrap();
         assert_eq!(code, ExitCode::SUCCESS);
         let logged = fs::read_to_string(&runner_log).unwrap();
         assert!(logged.contains("core:packages/core/src/z_direct.spec.ts"));
         assert!(logged.contains("web:packages/web/src/a_far.spec.ts"));
         assert!(logged.contains("web:packages/web/src/z_direct.spec.ts"));
 
-        // Failing workspace runner returns non-zero
+        // Unmatched tests fail loudly by default (without --allow-unmatched-runners)
         let mut failing_runners = HashMap::new();
         failing_runners.insert("packages/core/**".to_string(), "exit 7 # {}".to_string());
+        let unmatched_code = execute_workspace_runners(
+            &prep_alpha2.raw_tests,
+            &failing_runners,
+            &prep_alpha2.workspaces,
+            WorkspaceRunnerOptions::default(),
+            &root,
+        )
+        .unwrap();
+        assert_eq!(unmatched_code, ExitCode::FAILURE);
+
+        // Failing workspace runner returns non-zero when unmatched tests are explicitly allowed
         let fail_code = execute_workspace_runners(
             &prep_alpha2.raw_tests,
             &failing_runners,
-            false,
-            None,
-            false,
+            &prep_alpha2.workspaces,
+            WorkspaceRunnerOptions {
+                allow_unmatched_runners: true,
+                ..WorkspaceRunnerOptions::default()
+            },
             &root,
         )
         .unwrap();
@@ -4286,6 +4652,7 @@ mod tests {
             coverage_map: None,
             packages: false,
             run_workspace_runners: false,
+            allow_unmatched_runners: false,
             verbose: false,
             timings: false,
         };
@@ -4372,6 +4739,7 @@ mod tests {
             ignore_type_imports: false,
             symbol_level: false,
             coverage_map: Some(cov_rel.clone()),
+            allow_empty_baseline: false,
             format: "text".to_string(),
         })
         .unwrap();
@@ -4427,5 +4795,294 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(why_with.result, WhyResult::Affected(_)));
+    }
+
+    #[test]
+    fn test_cli_parsing_audit_flags() {
+        let aff_cli = Cli::try_parse_from([
+            "scopetest",
+            "affected",
+            "--run-workspace-runners",
+            "--allow-unmatched-runners",
+        ])
+        .unwrap();
+        match aff_cli.command {
+            Commands::Affected(args) => {
+                assert!(args.run_workspace_runners);
+                assert!(args.allow_unmatched_runners);
+            }
+            _ => panic!("expected Affected command"),
+        }
+
+        let verify_cli = Cli::try_parse_from([
+            "scopetest",
+            "verify",
+            "--baseline-file",
+            "baseline.txt",
+            "--allow-empty-baseline",
+        ])
+        .unwrap();
+        match verify_cli.command {
+            Commands::Verify(args) => {
+                assert!(args.allow_empty_baseline);
+            }
+            _ => panic!("expected Verify command"),
+        }
+    }
+
+    #[test]
+    fn test_load_graph_saves_cache_on_metadata_only_refresh() {
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        let leaf_path = root.join("src/leaf.ts");
+        fs::write(&leaf_path, "export const x = 1;\n").unwrap();
+        fs::write(
+            root.join("src/leaf.spec.ts"),
+            "import { x } from './leaf'; export const t = x;\n",
+        )
+        .unwrap();
+
+        let config = Config::default();
+        let cache = CacheManager::new(&root);
+        let builder = GraphBuilder::new(root.clone(), config.clone());
+
+        // Initial build writes cache.
+        let (g1, _) =
+            load_graph_with_builder(&builder, &config, &cache, false, false, false).unwrap();
+        assert_eq!(g1.file_count(), 2);
+        assert!(cache.exists());
+
+        // Touch mtime without changing content.
+        let future_mtime = std::time::SystemTime::now() + std::time::Duration::from_secs(10);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&leaf_path)
+            .unwrap()
+            .set_modified(future_mtime)
+            .unwrap();
+
+        // Loading the graph refreshes metadata and persists the updated cache.
+        let (g2, _) =
+            load_graph_with_builder(&builder, &config, &cache, false, true, false).unwrap();
+        assert_eq!(g2.file_count(), 2);
+
+        // Reloading the persisted cache directly should now need neither re-parse nor metadata refresh.
+        let mut reloaded = cache
+            .load(Some(builder.config_and_tsconfig_hash()))
+            .unwrap()
+            .expect("expected persisted cache");
+        let update = builder.update_incremental(&mut reloaded).unwrap();
+        assert_eq!(update.updated_count, 0);
+        assert!(update.deleted_dependents.is_empty());
+        assert!(!update.metadata_refreshed);
+    }
+
+    #[test]
+    fn test_workspace_runner_placeholders_escaping_and_validation() {
+        // Single-pass template expansion does not re-expand placeholder-like text inside substituted paths.
+        let expanded = expand_runner_template(
+            "run {} --rel {rel} --abs {abs}",
+            "'src/{rel}/a.spec.ts'",
+            "'a.spec.ts'",
+            "'/repo/src/{rel}/a.spec.ts'",
+        );
+        assert_eq!(
+            expanded,
+            "run 'src/{rel}/a.spec.ts' --rel 'a.spec.ts' --abs '/repo/src/{rel}/a.spec.ts'"
+        );
+        assert!(template_has_runner_placeholder("vitest run {}"));
+        assert!(template_has_runner_placeholder("vitest run {rel}"));
+        assert!(template_has_runner_placeholder("vitest run {abs}"));
+        assert!(!template_has_runner_placeholder("vitest run"));
+
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let workspaces = vec![workspace::WorkspacePackage {
+            name: "@mono/pkg-a".to_string(),
+            rel_dir: PathBuf::from("packages/pkg-a"),
+            abs_dir: root.join("packages/pkg-a"),
+        }];
+        let tests = vec![
+            PathBuf::from("packages/pkg-a/src/basic.spec.ts"),
+            PathBuf::from("packages/pkg-a/src/my file.spec.ts"),
+        ];
+
+        // 1. Empty runners with non-empty tests fails unless allow_unmatched_runners is set.
+        let empty_runners = HashMap::new();
+        assert_eq!(
+            execute_workspace_runners(
+                &tests,
+                &empty_runners,
+                &workspaces,
+                WorkspaceRunnerOptions::default(),
+                &root,
+            )
+            .unwrap(),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            execute_workspace_runners(
+                &tests,
+                &empty_runners,
+                &workspaces,
+                WorkspaceRunnerOptions {
+                    allow_unmatched_runners: true,
+                    ..WorkspaceRunnerOptions::default()
+                },
+                &root,
+            )
+            .unwrap(),
+            ExitCode::SUCCESS
+        );
+
+        // 2. Invalid runner glob pattern returns Err (even for empty test list).
+        let mut invalid_glob_runners = HashMap::new();
+        invalid_glob_runners.insert("packages/[unclosed/**".to_string(), "echo {}".to_string());
+        assert!(
+            execute_workspace_runners(
+                &tests,
+                &invalid_glob_runners,
+                &workspaces,
+                WorkspaceRunnerOptions::default(),
+                &root,
+            )
+            .is_err()
+        );
+        assert!(
+            execute_workspace_runners(
+                &[],
+                &invalid_glob_runners,
+                &workspaces,
+                WorkspaceRunnerOptions::default(),
+                &root,
+            )
+            .is_err()
+        );
+
+        // 3. Missing placeholder in matched runner command returns Err.
+        let mut missing_placeholder_runners = HashMap::new();
+        missing_placeholder_runners.insert(
+            "packages/pkg-a/**".to_string(),
+            "echo no-placeholder".to_string(),
+        );
+        assert!(
+            execute_workspace_runners(
+                &tests,
+                &missing_placeholder_runners,
+                &workspaces,
+                WorkspaceRunnerOptions::default(),
+                &root,
+            )
+            .is_err()
+        );
+
+        // 4. {rel}, {abs}, and {} expand accurately and keep paths with spaces as single arguments.
+        let rel_log = root.join("rel.log");
+        let abs_log = root.join("abs.log");
+        let mut rel_runners = HashMap::new();
+        rel_runners.insert(
+            "packages/pkg-a/**".to_string(),
+            format!(
+                "printf '%s\\n' {{rel}} >> \"{}\" && printf '%s\\n' {{abs}} >> \"{}\"",
+                rel_log.display(),
+                abs_log.display()
+            ),
+        );
+        let code = execute_workspace_runners(
+            &tests,
+            &rel_runners,
+            &workspaces,
+            WorkspaceRunnerOptions::default(),
+            &root,
+        )
+        .unwrap();
+        assert_eq!(code, ExitCode::SUCCESS);
+
+        let rel_lines: Vec<String> = fs::read_to_string(&rel_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(rel_lines, vec!["src/basic.spec.ts", "src/my file.spec.ts"]);
+
+        let abs_lines: Vec<String> = fs::read_to_string(&abs_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            abs_lines,
+            vec![
+                root.join("packages/pkg-a/src/basic.spec.ts")
+                    .to_string_lossy()
+                    .into_owned(),
+                root.join("packages/pkg-a/src/my file.spec.ts")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_verify_strict_baseline_and_empty_baseline_guard() {
+        let temp = TempDir::new().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(root.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(
+            root.join("src/a.spec.ts"),
+            "import { a } from './a'; export const t = a;\n",
+        )
+        .unwrap();
+
+        let base_verify = VerifyArgs {
+            baseline_file: None,
+            baseline_cmd: None,
+            base: None,
+            since: None,
+            staged: false,
+            files: vec![PathBuf::from("src/a.ts")],
+            no_untracked: false,
+            root: Some(root.clone()),
+            no_cache: true,
+            no_barrel_expand: false,
+            ignore_type_imports: false,
+            symbol_level: false,
+            coverage_map: None,
+            allow_empty_baseline: false,
+            format: "text".to_string(),
+        };
+
+        // Unrecognized JSON object `{}` must fail instead of falsely passing.
+        let empty_obj = root.join("empty_obj.json");
+        fs::write(&empty_obj, "{}").unwrap();
+        let err = evaluate_verify(&VerifyArgs {
+            baseline_file: Some(empty_obj),
+            ..base_verify.clone()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Unrecognized baseline JSON"));
+
+        // Empty baseline file must fail when project has tests unless --allow-empty-baseline is set.
+        let empty_txt = root.join("empty.txt");
+        fs::write(&empty_txt, "").unwrap();
+        let err = evaluate_verify(&VerifyArgs {
+            baseline_file: Some(empty_txt.clone()),
+            ..base_verify.clone()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("--allow-empty-baseline"));
+
+        let report = evaluate_verify(&VerifyArgs {
+            baseline_file: Some(empty_txt),
+            allow_empty_baseline: true,
+            ..base_verify
+        })
+        .unwrap();
+        assert!(report.passed);
+        assert_eq!(report.baseline_count, 0);
     }
 }

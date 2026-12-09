@@ -89,7 +89,8 @@ scopetest affected [OPTIONS]
 | `--shard <K/N>` | Split affected tests into 1-indexed CI shard `K/N` (e.g. `1/4`). |
 | `--timing-report <PATH>` | Path to Jest JSON or JUnit XML timing report for duration-balanced sharding (aliases: `--junit`, `--jest-timings`). |
 | `--packages` | Output affected workspace package names instead of file paths. |
-| `--run-workspace-runners` | Execute workspace-specific test runners configured under `"runners"` in `.scopetestrc.json` (conflicts with `--exec`). |
+| `--run-workspace-runners` | Execute workspace-specific test runners configured under `"runners"` in `.scopetestrc.json` (conflicts with `--exec`). Fails if any affected test does not match a runner unless `--allow-unmatched-runners` is set. |
+| `--allow-unmatched-runners` | Allow affected tests that do not match any configured runner in `"runners"` instead of exiting non-zero (used with `--run-workspace-runners`). |
 | `--symbol-level` | Enable intra-file symbol-level AST diffing. |
 | `--ignore-type-imports` | Ignore TypeScript `import type` / type-only imports when propagating affected files. |
 | `--coverage-map <PATH>` | Merge a runtime coverage map (V8 / Istanbul / LCOV / JSON test-to-file map) with static graph edges. |
@@ -220,7 +221,7 @@ scopetest verify --baseline-file baseline-tests.json --base origin/main
 scopetest verify --baseline-cmd "npx jest --listTests --findRelatedTests src/a.ts" --files src/a.ts
 ```
 
-Options: `--baseline-file <PATH>` / `--baseline-cmd <CMD>` (mutually exclusive), `-b, --base <REF>`, `--since <REF>`, `--staged`, `--files <PATH>...`, `--no-untracked`, `--symbol-level`, `--ignore-type-imports`, `--no-barrel-expand`, `--no-cache`, `-f, --format <text|json>`, `-r, --root <PATH>`.
+Options: `--baseline-file <PATH>` / `--baseline-cmd <CMD>` (mutually exclusive), `--allow-empty-baseline` (allow an empty baseline instead of failing), `-b, --base <REF>`, `--since <REF>`, `--staged`, `--files <PATH>...`, `--no-untracked`, `--symbol-level`, `--ignore-type-imports`, `--no-barrel-expand`, `--no-cache`, `-f, --format <text|json>`, `-r, --root <PATH>`.
 
 ---
 
@@ -354,8 +355,8 @@ Place an optional `.scopetestrc.json` file in your project root. All fields are 
     "**/vitest.config.*"
   ],
   "runners": {
-    "apps/web/**": "pnpm --filter web exec vitest run {}",
-    "packages/api/**": "pnpm --filter api exec jest --runTestsByPath {}"
+    "apps/web/**": "pnpm --filter web exec vitest run {rel}",
+    "packages/api/**": "pnpm --filter api exec jest --runTestsByPath {rel}"
   },
   "cacheEnabled": true,
   "defaultBase": "main"
@@ -374,7 +375,7 @@ Place an optional `.scopetestrc.json` file in your project root. All fields are 
 | `symbolLevel` | `boolean` | `false` | Enable intra-file symbol-level AST diffing by default. |
 | `globalDependencies` | `string[]` | Lockfiles, root `tsconfig*.json`, `jest`/`vitest`/`babel` configs | Files whose modification invalidates and runs all tests in the repository. |
 | `packageGlobalDependencies` | `string[]` | `**/tsconfig.json`, `**/jest.config.*`, `**/vitest.config.*` | Files whose modification invalidates all tests within their owning workspace package. |
-| `runners` | `Record<string, string>` | `{}` | Glob-to-command map used by `scopetest affected --run-workspace-runners`. |
+| `runners` | `Record<string, string>` | `{}` | Glob-to-command map used by `scopetest affected --run-workspace-runners`. Supported placeholders: `{}` (project-root-relative paths, or absolute with `--absolute`), `{rel}` (paths relativized to the matched workspace package/runner directory — recommended for commands like `pnpm --filter ... exec`), and `{abs}` (absolute paths). Unmatched tests fail by default unless `--allow-unmatched-runners` is passed. |
 | `cacheEnabled` | `boolean` | `true` | Enable reading/writing `.scopetest/cache.bin`. |
 | `defaultBase` | `string` | `"main"` | Default git base ref when neither `--base` nor `--since` is provided. |
 
@@ -433,6 +434,7 @@ jobs:
         uses: ekm1/scopetest@v1
         with:
           base: origin/${{ github.base_ref }}
+          format: json
           shard: ${{ matrix.shard }}/4
           order: distance
           threshold: 75%
@@ -442,16 +444,22 @@ jobs:
 
       - name: Run affected tests
         if: steps.scope.outputs.has-affected == 'true'
-        run: npx vitest run ${{ steps.scope.outputs.tests }}
+        env:
+          AFFECTED_TESTS_JSON: ${{ steps.scope.outputs.tests }}
+        run: |
+          mapfile -d '' -t TEST_FILES < <(printf '%s' "$AFFECTED_TESTS_JSON" | jq -j '.[] + "\u0000"')
+          npx vitest run "${TEST_FILES[@]}"
 ```
+
+> **Security & reproducibility note:** The Action pins `version` to a specific `scopetest-cli` release by default (override with `version:` if needed). Pass `steps.scope.outputs.tests` through `env:` with `format: json` rather than interpolating `${{ ... }}` directly inside a `run:` block. When using `format: paths` (the default), `tests`, `sources`, and `packages` outputs are shell-quoted (`@sh`).
 
 ### Action Outputs
 
 | Output | Description |
 | --- | --- |
-| `tests` | Affected test files formatted according to `format` (`paths`, `list`, `json`, or `markdown`). |
-| `sources` | Affected source files formatted according to `format`. |
-| `packages` | Affected workspace package names formatted according to `format`. |
+| `tests` | Affected test files formatted according to `format` (`paths` is shell-quoted; `list`, `json`, or `markdown`). |
+| `sources` | Affected source files formatted according to `format` (`paths` is shell-quoted). |
+| `packages` | Affected workspace package names formatted according to `format` (`paths` is shell-quoted). |
 | `affected-count` | Number of affected test files (in the current shard, if sharded). |
 | `total-count` | Total number of test files in the dependency graph. |
 | `has-affected` | `"true"` if `affected-count > 0`, otherwise `"false"`. |
@@ -472,34 +480,39 @@ import {
   stats,
 } from '@scopetest/core';
 
-// 1. Build (or incrementally update) the cached dependency graph
-const graphInfo = buildGraph({ root: process.cwd() });
+const root = process.cwd();
+
+// 1. Build (or refresh) the cached dependency graph
+const graphInfo = buildGraph(root);
 console.log(`Indexed ${graphInfo.fileCount} files (${graphInfo.edgeCount} edges)`);
 
-// 2. Query affected tests with symbol-level diffing and sharding
+// 2. Query affected tests with symbol-level diffing, coverage, and sharding
 const affected = findAffected({
-  root: process.cwd(),
+  root,
   base: 'origin/main',
   symbolLevel: true,
   ignoreTypeImports: true,
+  coverageMap: 'coverage/test-map.json',
   shard: '1/4',
   order: 'distance',
+  timingReport: 'junit.xml',
 });
 console.log(affected.tests, affected.packages, affected.triggerReason);
 
 // 3. Explain why a specific test is affected
 const explanation = why({
-  root: process.cwd(),
+  root,
   test: 'packages/app/src/checkout.spec.ts',
   base: 'origin/main',
+  coverageMap: 'coverage/test-map.json',
   all: true,
 });
-console.log(explanation.paths);
+console.log(explanation.affected, explanation.paths);
 
 // 4. Inspect graph health and analytics
-const health = doctor({ root: process.cwd() });
-const graphStats = stats({ root: process.cwd(), top: 10 });
-console.log(health.warnings, graphStats.topBlastRadius);
+const health = doctor(root);
+const graphStats = stats(root, 10);
+console.log(health.cache_status, health.unresolved_count, graphStats.top_blast_radius);
 ```
 
 ---

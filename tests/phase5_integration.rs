@@ -545,6 +545,7 @@ impl LanguageFrontend for MockPyFrontend {
             imports,
             exports: FileExports::default(),
             warnings: Vec::new(),
+            framework_assets: Vec::new(),
         })
     }
 

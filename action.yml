@@ -59,7 +59,7 @@ inputs:
   version:
     description: 'Version of scopetest-cli to install from npm'
     required: false
-    default: 'latest'
+    default: '1.0.0-next.0'
   github-token:
     description: 'GitHub token used to post/update pull request impact comments'
     required: false
@@ -67,22 +67,22 @@ inputs:
 
 outputs:
   tests:
-    description: 'Affected test files formatted according to the format input'
+    description: 'Affected test files formatted according to the format input (shell-quoted for paths format; scoped to the active shard when shard is set)'
     value: ${{ steps.run.outputs.tests }}
   sources:
-    description: 'Affected source files formatted according to the format input'
+    description: 'Affected source files formatted according to the format input (shell-quoted for paths format)'
     value: ${{ steps.run.outputs.sources }}
   packages:
-    description: 'Affected workspace package names formatted according to the format input'
+    description: 'Affected workspace package names formatted according to the format input (shell-quoted for paths format)'
     value: ${{ steps.run.outputs.packages }}
   affected-count:
-    description: 'Number of affected test files'
+    description: 'Number of affected test files (reflects the active shard when shard is set)'
     value: ${{ steps.run.outputs.affected-count }}
   total-count:
     description: 'Total number of test files in the dependency graph'
     value: ${{ steps.run.outputs.total-count }}
   has-affected:
-    description: 'Whether at least one test file is affected ("true" or "false")'
+    description: 'Whether at least one test file is affected ("true" or "false"; reflects the active shard when shard is set)'
     value: ${{ steps.run.outputs.has-affected }}
   trigger-reason:
     description: 'Reason for global/package invalidation or threshold fallback, if triggered'
@@ -96,10 +96,10 @@ runs:
       uses: actions/cache@v4
       with:
         path: ${{ inputs.root }}/.scopetest/cache.bin
-        key: scopetest-${{ runner.os }}-${{ hashFiles('**/tsconfig*.json', '**/.scopetestrc.json', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock') }}-${{ github.sha }}
+        key: scopetest-${{ runner.os }}-${{ inputs.version }}-${{ hashFiles('**/tsconfig*.json', '**/.scopetestrc.json', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock') }}-${{ github.sha }}
         restore-keys: |
-          scopetest-${{ runner.os }}-${{ hashFiles('**/tsconfig*.json', '**/.scopetestrc.json', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock') }}-
-          scopetest-${{ runner.os }}-
+          scopetest-${{ runner.os }}-${{ inputs.version }}-${{ hashFiles('**/tsconfig*.json', '**/.scopetestrc.json', '**/package-lock.json', '**/pnpm-lock.yaml', '**/yarn.lock') }}-
+          scopetest-${{ runner.os }}-${{ inputs.version }}-
 
     - name: Install scopetest-cli
       shell: bash
@@ -177,9 +177,9 @@ runs:
         FMT="$(printf '%s' "${INPUT_FORMAT:-paths}" | tr '[:upper:]' '[:lower:]')"
         case "$FMT" in
           paths|jest|vitest)
-            TESTS="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.tests // []) | join(" ")')"
-            SOURCES="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.sources // []) | join(" ")')"
-            PACKAGES="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.packages // []) | join(" ")')"
+            TESTS="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.tests // []) | map(@sh) | join(" ")')"
+            SOURCES="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.sources // []) | map(@sh) | join(" ")')"
+            PACKAGES="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.packages // []) | map(@sh) | join(" ")')"
             ;;
           list)
             TESTS="$(printf '%s' "$JSON_OUTPUT" | jq -r '(.tests // []) | join("\n")')"

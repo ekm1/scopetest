@@ -10,10 +10,11 @@ use std::path::Path;
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    BindingPattern, Class, ClassElement, Declaration, ExportDefaultDeclarationKind,
-    ImportDeclaration, ImportDeclarationSpecifier, ImportPhase, ModuleExportName, Program,
-    Statement, StringLiteral, TSImportEqualsDeclaration, TSModuleReference, VariableDeclaration,
-    VariableDeclarationKind, WithClause,
+    ArrayExpressionElement, BindingPattern, Class, ClassElement, Declaration,
+    ExportDefaultDeclarationKind, Expression, ImportDeclaration, ImportDeclarationSpecifier,
+    ImportPhase, ModuleExportName, ObjectPropertyKind, Program, Statement, StringLiteral,
+    TSEnumDeclaration, TSImportEqualsDeclaration, TSModuleReference, TSNamespaceDeclaration,
+    TSNamespaceDeclarationBody, VariableDeclaration, VariableDeclarationKind, WithClause,
 };
 use oxc_parser::Parser;
 use oxc_semantic::{Semantic, SemanticBuilder, SymbolId};
@@ -378,7 +379,11 @@ impl<'a> SymbolCollector<'a> {
             let norm_inner = self.normalizer.normalize_span(declarator.span);
             let norm = format!("{declare_prefix}{kind_str}:{norm_inner}");
 
-            if is_using {
+            let has_side_effect = !var_decl.declare
+                && (is_using
+                    || pattern_has_side_effects(&declarator.id)
+                    || declarator.init.as_ref().is_some_and(|e| !is_pure_expr(e)));
+            if has_side_effect {
                 self.push_side_effect(Some(declarator.span), norm.clone());
             }
 
@@ -483,32 +488,10 @@ impl<'a> SymbolCollector<'a> {
                 }
             }
             Declaration::TSEnumDeclaration(enum_decl) => {
-                let name = enum_decl.id.name.to_string();
-                let norm = self.normalizer.normalize_span(enum_decl.span);
-                self.push_decl(vec![name.clone()], enum_decl.span, &norm);
-                if is_exported {
-                    self.exports
-                        .entry(name.clone())
-                        .or_default()
-                        .push(ExportEntry::LocalBinding {
-                            local_name: name,
-                            is_type: false,
-                        });
-                }
+                self.record_enum_decl(enum_decl, is_exported);
             }
             Declaration::TSNamespaceDeclaration(ns) => {
-                let name = ns.id.name.to_string();
-                let norm = self.normalizer.normalize_span(ns.span);
-                self.push_decl(vec![name.clone()], ns.span, &norm);
-                if is_exported {
-                    self.exports
-                        .entry(name.clone())
-                        .or_default()
-                        .push(ExportEntry::LocalBinding {
-                            local_name: name,
-                            is_type: false,
-                        });
-                }
+                self.record_namespace_decl(ns, is_exported);
             }
             Declaration::TSImportEqualsDeclaration(imp) => {
                 self.record_ts_import_equals(imp, is_exported);
@@ -521,6 +504,42 @@ impl<'a> SymbolCollector<'a> {
                 let norm = self.normalizer.normalize_span(global.span);
                 self.push_side_effect(Some(global.span), norm);
             }
+        }
+    }
+
+    fn record_enum_decl(&mut self, enum_decl: &TSEnumDeclaration<'_>, is_exported: bool) {
+        let name = enum_decl.id.name.to_string();
+        let norm = self.normalizer.normalize_span(enum_decl.span);
+        if enum_has_side_effects(enum_decl) {
+            self.push_side_effect(Some(enum_decl.span), format!("enum-side-effect:{norm}"));
+        }
+        self.push_decl(vec![name.clone()], enum_decl.span, &norm);
+        if is_exported {
+            self.exports
+                .entry(name.clone())
+                .or_default()
+                .push(ExportEntry::LocalBinding {
+                    local_name: name,
+                    is_type: false,
+                });
+        }
+    }
+
+    fn record_namespace_decl(&mut self, ns: &TSNamespaceDeclaration<'_>, is_exported: bool) {
+        let name = ns.id.name.to_string();
+        let norm = self.normalizer.normalize_span(ns.span);
+        if ts_namespace_has_side_effects(ns) {
+            self.push_side_effect(Some(ns.span), format!("namespace-side-effect:{norm}"));
+        }
+        self.push_decl(vec![name.clone()], ns.span, &norm);
+        if is_exported {
+            self.exports
+                .entry(name.clone())
+                .or_default()
+                .push(ExportEntry::LocalBinding {
+                    local_name: name,
+                    is_type: false,
+                });
         }
     }
 
@@ -638,6 +657,16 @@ impl<'a> SymbolCollector<'a> {
                     _ => {
                         let expr_span = export_default.declaration.span();
                         let norm = self.normalizer.normalize_span(expr_span);
+                        if export_default
+                            .declaration
+                            .as_expression()
+                            .is_none_or(|e| !is_pure_expr(e))
+                        {
+                            self.push_side_effect(
+                                Some(expr_span),
+                                format!("export-default-side-effect:{norm}"),
+                            );
+                        }
                         let decl_idx = self.push_decl(Vec::new(), expr_span, &norm);
                         self.exports
                             .entry("default".to_string())
@@ -670,12 +699,10 @@ impl<'a> SymbolCollector<'a> {
                 self.push_decl(vec![iface.id.name.to_string()], iface.span, &norm);
             }
             Statement::TSEnumDeclaration(enum_decl) => {
-                let norm = self.normalizer.normalize_span(enum_decl.span);
-                self.push_decl(vec![enum_decl.id.name.to_string()], enum_decl.span, &norm);
+                self.record_enum_decl(enum_decl, false);
             }
             Statement::TSNamespaceDeclaration(ns) => {
-                let norm = self.normalizer.normalize_span(ns.span);
-                self.push_decl(vec![ns.id.name.to_string()], ns.span, &norm);
+                self.record_namespace_decl(ns, false);
             }
             Statement::ExpressionStatement(_)
             | Statement::ForStatement(_)
@@ -946,7 +973,8 @@ fn find_containing_span(index: &[(Span, usize)], target: Span) -> Option<usize> 
 }
 
 /// Normalizes code spans by stripping parser-identified `//` and `/* ... */` comments
-/// and collapsing insignificant whitespace outside string, regex, and template quasi literals.
+/// and collapsing insignificant whitespace outside string, regex, template quasi, and JSX text literals,
+/// while preserving ASI-significant line terminators.
 struct CodeNormalizer<'a> {
     source: &'a str,
     comment_spans: Vec<Span>,
@@ -964,6 +992,7 @@ impl<'a> CodeNormalizer<'a> {
                 AstKind::StringLiteral(lit) => lit.span,
                 AstKind::RegExpLiteral(re) => re.span,
                 AstKind::TemplateElement(el) => el.span,
+                AstKind::JSXText(text) => text.span,
                 _ => continue,
             };
             if span.start < span.end {
@@ -1013,8 +1042,10 @@ impl<'a> CodeNormalizer<'a> {
         let mut out = String::with_capacity(end - start);
         let mut pos = start;
         let mut pending_space = false;
+        let mut saw_newline = false;
         let mut last_char: Option<char> = None;
         let mut last_was_preserved = false;
+        let mut prev_word = String::new();
 
         while pos < end {
             while ci < self.comment_spans.len() && (self.comment_spans[ci].end as usize) <= pos {
@@ -1031,6 +1062,12 @@ impl<'a> CodeNormalizer<'a> {
                 let c_end = (c.end as usize).min(end);
                 if c_start <= pos && pos < c_end {
                     pending_space = true;
+                    if self.source.is_char_boundary(pos)
+                        && self.source.is_char_boundary(c_end)
+                        && self.source[pos..c_end].chars().any(is_line_terminator)
+                    {
+                        saw_newline = true;
+                    }
                     pos = c_end;
                     continue;
                 }
@@ -1046,7 +1083,9 @@ impl<'a> CodeNormalizer<'a> {
                     && self.source.is_char_boundary(p_end)
                 {
                     let slice = &self.source[pos..p_end];
-                    if pending_space
+                    if saw_newline && !out.is_empty() && is_asi_restricted_keyword(&prev_word) {
+                        out.push('\n');
+                    } else if pending_space
                         && !out.is_empty()
                         && needs_space_before_preserved(
                             last_char,
@@ -1060,34 +1099,75 @@ impl<'a> CodeNormalizer<'a> {
                     last_char = slice.chars().last();
                     last_was_preserved = true;
                     pending_space = false;
+                    saw_newline = false;
+                    prev_word.clear();
                     pos = p_end;
                     continue;
                 }
             }
 
-            let Some(ch) = self.source[pos..end].chars().next() else {
+            let rest = &self.source[pos..end];
+            let Some(ch) = rest.chars().next() else {
                 break;
             };
             pos += ch.len_utf8();
 
             if ch.is_whitespace() {
                 pending_space = true;
+                if is_line_terminator(ch) {
+                    saw_newline = true;
+                }
             } else {
-                if pending_space
+                let emit_newline = saw_newline
+                    && !out.is_empty()
+                    && ((is_asi_restricted_keyword(&prev_word)
+                        && !matches!(ch, ';' | '}' | ')' | ']' | ','))
+                        || (can_precede_postfix_or_arrow(last_char)
+                            && (rest.starts_with("++")
+                                || rest.starts_with("--")
+                                || rest.starts_with("=>"))));
+
+                if emit_newline {
+                    out.push('\n');
+                } else if pending_space
                     && !out.is_empty()
                     && needs_space(last_char, last_was_preserved, ch)
                 {
                     out.push(' ');
                 }
                 out.push(ch);
+                if pending_space {
+                    prev_word.clear();
+                }
+                if is_ident_or_num_char(ch) {
+                    prev_word.push(ch);
+                } else {
+                    prev_word.clear();
+                }
                 last_char = Some(ch);
                 last_was_preserved = false;
                 pending_space = false;
+                saw_newline = false;
             }
         }
 
         out
     }
+}
+
+fn is_line_terminator(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+fn is_asi_restricted_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "return" | "throw" | "break" | "continue" | "yield" | "async"
+    )
+}
+
+fn can_precede_postfix_or_arrow(prev: Option<char>) -> bool {
+    matches!(prev, Some(c) if is_ident_or_num_char(c) || matches!(c, ')' | ']'))
 }
 
 fn is_ident_or_num_char(c: char) -> bool {
@@ -1167,16 +1247,219 @@ fn format_with_clause(
 }
 
 fn class_has_side_effect_features(class: &Class<'_>) -> bool {
+    if class.declare {
+        return false;
+    }
     if !class.decorators.is_empty() {
+        return true;
+    }
+    if class
+        .heritage_expression()
+        .is_some_and(|expr| !is_pure_expr(expr))
+    {
         return true;
     }
     class.body.body.iter().any(|elem| match elem {
         ClassElement::StaticBlock(_) => true,
-        ClassElement::PropertyDefinition(p) => !p.decorators.is_empty(),
-        ClassElement::MethodDefinition(m) => !m.decorators.is_empty(),
-        ClassElement::AccessorProperty(a) => !a.decorators.is_empty(),
+        ClassElement::PropertyDefinition(prop) => {
+            !prop.decorators.is_empty()
+                || (prop.key.is_computed()
+                    && prop.key.as_expression().is_none_or(|e| !is_pure_expr(e)))
+                || (prop.r#static && prop.value.as_ref().is_some_and(|v| !is_pure_expr(v)))
+        }
+        ClassElement::MethodDefinition(method) => {
+            !method.decorators.is_empty()
+                || (method.key.is_computed()
+                    && method.key.as_expression().is_none_or(|e| !is_pure_expr(e)))
+        }
+        ClassElement::AccessorProperty(acc) => {
+            !acc.decorators.is_empty()
+                || (acc.key.is_computed()
+                    && acc.key.as_expression().is_none_or(|e| !is_pure_expr(e)))
+                || (acc.r#static && acc.value.as_ref().is_some_and(|v| !is_pure_expr(v)))
+        }
         ClassElement::TSIndexSignature(_) => false,
     })
+}
+
+fn pattern_has_side_effects(pattern: &BindingPattern<'_>) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(_) => false,
+        BindingPattern::ObjectPattern(obj) => {
+            obj.properties.iter().any(|prop| {
+                (prop.key.is_computed()
+                    && prop.key.as_expression().is_none_or(|e| !is_pure_expr(e)))
+                    || pattern_has_side_effects(&prop.value)
+            }) || obj
+                .rest
+                .as_ref()
+                .is_some_and(|rest| pattern_has_side_effects(&rest.argument))
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            arr.elements.iter().any(|elem| {
+                elem.as_binding_pattern()
+                    .is_some_and(pattern_has_side_effects)
+            }) || arr
+                .rest
+                .as_ref()
+                .is_some_and(|rest| pattern_has_side_effects(&rest.argument))
+        }
+        BindingPattern::AssignmentPattern(assign) => {
+            pattern_has_side_effects(&assign.left) || !is_pure_expr(&assign.right)
+        }
+    }
+}
+
+fn variable_declaration_has_side_effects(var_decl: &VariableDeclaration<'_>) -> bool {
+    if var_decl.declare {
+        return false;
+    }
+    if matches!(
+        var_decl.kind,
+        VariableDeclarationKind::Using | VariableDeclarationKind::AwaitUsing
+    ) {
+        return true;
+    }
+    var_decl.declarations.iter().any(|declarator| {
+        pattern_has_side_effects(&declarator.id)
+            || declarator
+                .init
+                .as_ref()
+                .is_some_and(|init| !is_pure_expr(init))
+    })
+}
+
+fn enum_has_side_effects(enum_decl: &TSEnumDeclaration<'_>) -> bool {
+    if enum_decl.declare {
+        return false;
+    }
+    enum_decl.body.members.iter().any(|m| {
+        m.initializer
+            .as_ref()
+            .is_some_and(|expr| !is_pure_expr(expr))
+    })
+}
+
+fn ts_namespace_has_side_effects(ns: &TSNamespaceDeclaration<'_>) -> bool {
+    if ns.declare {
+        return false;
+    }
+    ts_namespace_body_has_side_effects(&ns.body)
+}
+
+fn ts_namespace_body_has_side_effects(body: &TSNamespaceDeclarationBody<'_>) -> bool {
+    match body {
+        TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+            ts_namespace_has_side_effects(inner)
+        }
+        TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+            block.body.iter().any(statement_has_side_effects)
+        }
+    }
+}
+
+fn statement_has_side_effects(stmt: &Statement<'_>) -> bool {
+    match stmt {
+        Statement::ImportDeclaration(_)
+        | Statement::ExportNamedDeclaration(_)
+        | Statement::ExportFromDeclaration(_)
+        | Statement::ExportAllDeclaration(_)
+        | Statement::EmptyStatement(_)
+        | Statement::TSTypeAliasDeclaration(_)
+        | Statement::TSInterfaceDeclaration(_)
+        | Statement::TSNamespaceExportDeclaration(_)
+        | Statement::TSExternalModuleDeclaration(_)
+        | Statement::TSGlobalDeclaration(_) => false,
+        Statement::TSImportEqualsDeclaration(decl) => {
+            !decl.import_kind.is_type() && decl.module_reference.is_external()
+        }
+        Statement::ExportDeclaration(decl) => declaration_has_side_effects(&decl.declaration),
+        Statement::ExportDefaultDeclaration(decl) => match &decl.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(_)
+            | ExportDefaultDeclarationKind::TSInterfaceDeclaration(_)
+            | ExportDefaultDeclarationKind::Identifier(_) => false,
+            ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                class_has_side_effect_features(class)
+            }
+            _ => decl
+                .declaration
+                .as_expression()
+                .is_none_or(|expr| !is_pure_expr(expr)),
+        },
+        Statement::FunctionDeclaration(_) => false,
+        Statement::ClassDeclaration(class) => class_has_side_effect_features(class),
+        Statement::VariableDeclaration(var_decl) => variable_declaration_has_side_effects(var_decl),
+        Statement::TSEnumDeclaration(enum_decl) => enum_has_side_effects(enum_decl),
+        Statement::TSNamespaceDeclaration(ns_decl) => ts_namespace_has_side_effects(ns_decl),
+        Statement::TSExportAssignment(assign) => !is_pure_expr(&assign.expression),
+        _ => true,
+    }
+}
+
+fn declaration_has_side_effects(decl: &Declaration<'_>) -> bool {
+    match decl {
+        Declaration::VariableDeclaration(var_decl) => {
+            variable_declaration_has_side_effects(var_decl)
+        }
+        Declaration::FunctionDeclaration(_)
+        | Declaration::TSTypeAliasDeclaration(_)
+        | Declaration::TSInterfaceDeclaration(_)
+        | Declaration::TSExternalModuleDeclaration(_)
+        | Declaration::TSGlobalDeclaration(_) => false,
+        Declaration::ClassDeclaration(class) => class_has_side_effect_features(class),
+        Declaration::TSEnumDeclaration(enum_decl) => enum_has_side_effects(enum_decl),
+        Declaration::TSNamespaceDeclaration(ns_decl) => ts_namespace_has_side_effects(ns_decl),
+        Declaration::TSImportEqualsDeclaration(import_decl) => {
+            !import_decl.import_kind.is_type() && import_decl.module_reference.is_external()
+        }
+    }
+}
+
+fn is_pure_expr(expr: &Expression<'_>) -> bool {
+    match expr {
+        Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BigIntLiteral(_)
+        | Expression::RegExpLiteral(_)
+        | Expression::StringLiteral(_)
+        | Expression::Identifier(_)
+        | Expression::ThisExpression(_)
+        | Expression::ImportMeta(_)
+        | Expression::ArrowFunctionExpression(_)
+        | Expression::FunctionExpression(_) => true,
+        Expression::TemplateLiteral(tpl) => tpl.expressions.iter().all(is_pure_expr),
+        Expression::ClassExpression(class) => !class_has_side_effect_features(class),
+        Expression::ArrayExpression(arr) => arr.elements.iter().all(|elem| match elem {
+            ArrayExpressionElement::Elision(_) => true,
+            ArrayExpressionElement::SpreadElement(_) => false,
+            _ => elem.as_expression().is_some_and(is_pure_expr),
+        }),
+        Expression::ObjectExpression(obj) => obj.properties.iter().all(|prop| match prop {
+            ObjectPropertyKind::ObjectProperty(p) => {
+                (!p.key.is_computed() || p.key.as_expression().is_some_and(is_pure_expr))
+                    && is_pure_expr(&p.value)
+            }
+            ObjectPropertyKind::MethodProperty(m) => {
+                !m.key.is_computed() || m.key.as_expression().is_some_and(is_pure_expr)
+            }
+            ObjectPropertyKind::SpreadProperty(_) => false,
+        }),
+        Expression::ParenthesizedExpression(e) => is_pure_expr(&e.expression),
+        Expression::TSAsExpression(e) => is_pure_expr(&e.expression),
+        Expression::TSSatisfiesExpression(e) => is_pure_expr(&e.expression),
+        Expression::TSTypeAssertion(e) => is_pure_expr(&e.expression),
+        Expression::TSNonNullExpression(e) => is_pure_expr(&e.expression),
+        Expression::TSInstantiationExpression(e) => is_pure_expr(&e.expression),
+        Expression::UnaryExpression(u) => !u.operator.is_delete() && is_pure_expr(&u.argument),
+        Expression::BinaryExpression(b) => is_pure_expr(&b.left) && is_pure_expr(&b.right),
+        Expression::LogicalExpression(l) => is_pure_expr(&l.left) && is_pure_expr(&l.right),
+        Expression::ConditionalExpression(c) => {
+            is_pure_expr(&c.test) && is_pure_expr(&c.consequent) && is_pure_expr(&c.alternate)
+        }
+        Expression::SequenceExpression(s) => s.expressions.iter().all(is_pure_expr),
+        _ => false,
+    }
 }
 
 fn class_full_span(class: &Class<'_>) -> Span {
@@ -1955,6 +2238,206 @@ export default { name: 'App' };
         assert_eq!(
             diff_exported_symbols(old_vue, new_vue_tpl, &vue_path),
             ChangedSymbols::All
+        );
+    }
+
+    #[test]
+    fn test_asi_line_breaks_are_detected() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "return number",
+                "export function f() { return 1; }\nexport function other() { return 0; }",
+                "export function f() { return\n1; }\nexport function other() { return 0; }",
+                "f",
+            ),
+            (
+                "return parenthesized",
+                "export function f() { return (1); }\nexport function other() { return 0; }",
+                "export function f() { return\n(1); }\nexport function other() { return 0; }",
+                "f",
+            ),
+            (
+                "return object literal",
+                "export function f() { return { a: 1 }; }\nexport function other() { return 0; }",
+                "export function f() { return\n{ a: 1 }; }\nexport function other() { return 0; }",
+                "f",
+            ),
+            (
+                "break label",
+                "export function f(lbl: number) { lbl: while (true) { break lbl; } }\nexport function other() { return 0; }",
+                "export function f(lbl: number) { lbl: while (true) { break\nlbl; } }\nexport function other() { return 0; }",
+                "f",
+            ),
+            (
+                "continue label",
+                "export function f(lbl: number) { lbl: while (true) { continue lbl; } }\nexport function other() { return 0; }",
+                "export function f(lbl: number) { lbl: while (true) { continue\nlbl; } }\nexport function other() { return 0; }",
+                "f",
+            ),
+            (
+                "yield value",
+                "export function* g() { yield 1; }\nexport function other() { return 0; }",
+                "export function* g() { yield\n1; }\nexport function other() { return 0; }",
+                "g",
+            ),
+            (
+                "postfix vs prefix increment",
+                "export function f(a: number, b: number) { a++\nb\nreturn a + b; }\nexport function other() { return 0; }",
+                "export function f(a: number, b: number) { a\n++\nb\nreturn a + b; }\nexport function other() { return 0; }",
+                "f",
+            ),
+            (
+                "async function vs expression",
+                "export function f(async: number) { async function inner() { return 1; } return inner; }\nexport function other() { return 0; }",
+                "export function f(async: number) { async\nfunction inner() { return 1; } return inner; }\nexport function other() { return 0; }",
+                "f",
+            ),
+            (
+                "return string literal",
+                "export function f() { return \"ok\"; }\nexport function other() { return 0; }",
+                "export function f() { return\n\"ok\"; }\nexport function other() { return 0; }",
+                "f",
+            ),
+            (
+                "return with multiline comment",
+                "export function f() { return /* ok */ 1; }\nexport function other() { return 0; }",
+                "export function f() { return /*\nok */ 1; }\nexport function other() { return 0; }",
+                "f",
+            ),
+        ];
+
+        for (label, old, new, expected_sym) in cases {
+            assert_eq!(
+                diff_exported_symbols(old, new, &ts_path()),
+                named(&[expected_sym]),
+                "ASI case failed: {label}"
+            );
+        }
+
+        // Formatting-only newlines around prefix ++ or bare return should not cause false positives.
+        let fmt_old = "export function f(b: number) { ++b; return }";
+        let fmt_new = "export function f(b: number) {\n  ++b;\n  return\n}";
+        assert_eq!(
+            diff_exported_symbols(fmt_old, fmt_new, &ts_path()),
+            ChangedSymbols::None
+        );
+    }
+
+    #[test]
+    fn test_jsx_text_whitespace_is_detected() {
+        let tsx_path = PathBuf::from("Comp.tsx");
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "space before expression",
+                "export function Comp({ name }: { name: string }) { return <p>Hello {name}</p>; }\nexport function Other() { return <span />; }",
+                "export function Comp({ name }: { name: string }) { return <p>Hello{name}</p>; }\nexport function Other() { return <span />; }",
+            ),
+            (
+                "collapsed spaces in pre",
+                "export function Comp() { return <pre>a  b</pre>; }\nexport function Other() { return <span />; }",
+                "export function Comp() { return <pre>a b</pre>; }\nexport function Other() { return <span />; }",
+            ),
+            (
+                "delimiter spacing in JSX text",
+                "export function Comp() { return <p>a:b</p>; }\nexport function Other() { return <span />; }",
+                "export function Comp() { return <p>a: b</p>; }\nexport function Other() { return <span />; }",
+            ),
+            (
+                "leading and trailing text spaces",
+                "export function Comp() { return <p> hello </p>; }\nexport function Other() { return <span />; }",
+                "export function Comp() { return <p>hello</p>; }\nexport function Other() { return <span />; }",
+            ),
+        ];
+
+        for (label, old, new) in cases {
+            assert_eq!(
+                diff_exported_symbols(old, new, &tsx_path),
+                named(&["Comp"]),
+                "JSX text case failed: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_declaration_module_evaluation_side_effects_return_all() {
+        let side_effect_cases: &[(&str, &str, &str)] = &[
+            (
+                "class static field initializer",
+                "export class C { static x = register(1); }\nexport function helper() { return 1; }",
+                "export class C { static x = register(2); }\nexport function helper() { return 1; }",
+            ),
+            (
+                "class computed method key",
+                "export class C { [key(1)]() {} }\nexport function helper() { return 1; }",
+                "export class C { [key(2)]() {} }\nexport function helper() { return 1; }",
+            ),
+            (
+                "class impure extends expression",
+                "export class C extends getBase(1) {}\nexport function helper() { return 1; }",
+                "export class C extends getBase(2) {}\nexport function helper() { return 1; }",
+            ),
+            (
+                "non-exported impure const",
+                "const _init = register(1);\nexport function helper() { return 1; }",
+                "const _init = register(2);\nexport function helper() { return 1; }",
+            ),
+            (
+                "exported impure const",
+                "export const A = register(1);\nexport function helper() { return 1; }",
+                "export const A = register(2);\nexport function helper() { return 1; }",
+            ),
+            (
+                "non-exported namespace with side effect",
+                "namespace NS { register(1); }\nexport function helper() { return 1; }",
+                "namespace NS { register(2); }\nexport function helper() { return 1; }",
+            ),
+            (
+                "exported namespace with side effect",
+                "export namespace NS { register(1); }\nexport function helper() { return 1; }",
+                "export namespace NS { register(2); }\nexport function helper() { return 1; }",
+            ),
+            (
+                "non-exported enum with impure initializer",
+                "enum E { A = register(1) }\nexport function helper() { return 1; }",
+                "enum E { A = register(2) }\nexport function helper() { return 1; }",
+            ),
+            (
+                "exported enum with impure initializer",
+                "export enum E { A = register(1) }\nexport function helper() { return 1; }",
+                "export enum E { A = register(2) }\nexport function helper() { return 1; }",
+            ),
+        ];
+
+        for (label, old, new) in side_effect_cases {
+            assert_eq!(
+                diff_exported_symbols(old, new, &ts_path()),
+                ChangedSymbols::All,
+                "side-effect declaration case failed: {label}"
+            );
+        }
+
+        // Pure class, enum, and namespace declarations remain selectively scoped.
+        let old_pure_class = "export class Pure extends Base { static x = 1; m() { return 1; } }\nexport function helper() { return 1; }";
+        let new_pure_class = "export class Pure extends Base { static x = 2; m() { return 1; } }\nexport function helper() { return 1; }";
+        assert_eq!(
+            diff_exported_symbols(old_pure_class, new_pure_class, &ts_path()),
+            named(&["Pure"])
+        );
+
+        let old_pure_enum =
+            "export enum PureEnum { A = 1 }\nexport function helper() { return 1; }";
+        let new_pure_enum =
+            "export enum PureEnum { A = 2 }\nexport function helper() { return 1; }";
+        assert_eq!(
+            diff_exported_symbols(old_pure_enum, new_pure_enum, &ts_path()),
+            named(&["PureEnum"])
+        );
+
+        let old_pure_ns = "export namespace PureNS { export const x = 1; }\nexport function helper() { return 1; }";
+        let new_pure_ns = "export namespace PureNS { export const x = 2; }\nexport function helper() { return 1; }";
+        assert_eq!(
+            diff_exported_symbols(old_pure_ns, new_pure_ns, &ts_path()),
+            named(&["PureNS"])
         );
     }
 }

@@ -40,11 +40,12 @@ pub use builder::{BuildError, GraphBuilder, IncrementalUpdate};
 pub use config::Config;
 pub use coverage::{CoverageError, load_coverage_edges, merge_coverage_into_graph};
 pub use diagnostics::{
-    DoctorReport, FileInspection, VerifyReport, inspect_file, parse_baseline_tests, run_doctor,
-    verify_against_baseline,
+    DoctorReport, FileInspection, VerifyReport, inspect_file, parse_baseline_tests,
+    parse_baseline_tests_strict, run_doctor, verify_against_baseline,
 };
 pub use frameworks::{
-    apply_framework_edges, extract_sfc_scripts, is_sfc_file, sfc_uses_typescript,
+    apply_framework_edges, apply_framework_edges_for_parsed, apply_framework_edges_incremental,
+    extract_sfc_scripts, is_sfc_file, sfc_uses_typescript,
 };
 pub use frontend::{FrontendRegistry, JsTsFrontend, LanguageFrontend};
 pub use graph::{
@@ -58,5 +59,5 @@ pub use symbol::{ChangedSymbols, diff_exported_symbols};
 pub use watch::{WatchCycleResult, WatchOptions, is_watch_relevant_path, process_watch_batch};
 pub use workspace::{
     RunnerGroup, WorkspacePackage, discover_workspaces, group_tests_by_runner,
-    map_affected_packages,
+    map_affected_packages, relativize_test_for_runner, try_group_tests_by_runner,
 };

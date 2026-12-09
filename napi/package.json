@@ -4,6 +4,15 @@
   "description": "Programmatic Node.js NAPI bindings for scopetest",
   "main": "index.js",
   "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "*.node"
+  ],
+  "scripts": {
+    "build": "napi build --release",
+    "build:debug": "napi build"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -12,6 +21,19 @@
   },
   "engines": {
     "node": ">=18"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "^3.0.0"
+  },
+  "optionalDependencies": {
+    "@scopetest/core-darwin-arm64": "1.0.0-next.0",
+    "@scopetest/core-darwin-x64": "1.0.0-next.0",
+    "@scopetest/core-linux-arm64-gnu": "1.0.0-next.0",
+    "@scopetest/core-linux-arm64-musl": "1.0.0-next.0",
+    "@scopetest/core-linux-x64-gnu": "1.0.0-next.0",
+    "@scopetest/core-linux-x64-musl": "1.0.0-next.0",
+    "@scopetest/core-win32-arm64-msvc": "1.0.0-next.0",
+    "@scopetest/core-win32-x64-msvc": "1.0.0-next.0"
   },
   "napi": {
     "binaryName": "scopetest-core",
@@ -22,7 +44,8 @@
       "x86_64-unknown-linux-musl",
       "aarch64-unknown-linux-gnu",
       "aarch64-unknown-linux-musl",
-      "x86_64-pc-windows-msvc"
+      "x86_64-pc-windows-msvc",
+      "aarch64-pc-windows-msvc"
     ]
   }
 }

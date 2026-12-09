@@ -170,6 +170,24 @@ fn default_test_patterns() -> Vec<String> {
         "**/*.spec.jsx".to_string(),
         "**/*.test.js".to_string(),
         "**/*.test.jsx".to_string(),
+        "**/*.spec.mts".to_string(),
+        "**/*.test.mts".to_string(),
+        "**/*.spec.cts".to_string(),
+        "**/*.test.cts".to_string(),
+        "**/*.spec.mjs".to_string(),
+        "**/*.test.mjs".to_string(),
+        "**/*.spec.cjs".to_string(),
+        "**/*.test.cjs".to_string(),
+        "**/*.spec.vue".to_string(),
+        "**/*.test.vue".to_string(),
+        "**/__tests__/**/*.ts".to_string(),
+        "**/__tests__/**/*.tsx".to_string(),
+        "**/__tests__/**/*.mts".to_string(),
+        "**/__tests__/**/*.cts".to_string(),
+        "**/__tests__/**/*.js".to_string(),
+        "**/__tests__/**/*.jsx".to_string(),
+        "**/__tests__/**/*.mjs".to_string(),
+        "**/__tests__/**/*.cjs".to_string(),
     ]
 }
 
@@ -233,17 +251,30 @@ fn default_global_dependencies() -> Vec<String> {
         "bun.lock".to_string(),
         "tsconfig.json".to_string(),
         "tsconfig.base.json".to_string(),
+        "tsconfig.*.json".to_string(),
         "jest.config.*".to_string(),
         "vitest.config.*".to_string(),
+        "vite.config.*".to_string(),
+        "playwright.config.*".to_string(),
         "babel.config.*".to_string(),
+        ".babelrc".to_string(),
+        ".babelrc.*".to_string(),
+        ".swcrc".to_string(),
+        ".scopetestrc.json".to_string(),
     ]
 }
 
 fn default_package_global_dependencies() -> Vec<String> {
     vec![
         "**/tsconfig.json".to_string(),
+        "**/tsconfig.*.json".to_string(),
         "**/jest.config.*".to_string(),
         "**/vitest.config.*".to_string(),
+        "**/vite.config.*".to_string(),
+        "**/playwright.config.*".to_string(),
+        "**/.babelrc".to_string(),
+        "**/.babelrc.*".to_string(),
+        "**/.swcrc".to_string(),
     ]
 }
 
@@ -344,6 +375,25 @@ impl Config {
         self.global_deps_glob = Some(CompiledGlobSet::compile(&self.global_dependencies)?);
         self.package_global_deps_glob =
             Some(CompiledGlobSet::compile(&self.package_global_dependencies)?);
+
+        for key in self.runners.keys() {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::ParseError(format!(
+                    "Invalid runner glob pattern '{key}': pattern cannot be empty"
+                )));
+            }
+            let norm_key = normalize_path(Path::new(trimmed));
+            if norm_key.is_empty() {
+                return Err(ConfigError::ParseError(format!(
+                    "Invalid runner glob pattern '{key}': pattern cannot be empty"
+                )));
+            }
+            Glob::new(&norm_key).map_err(|e| {
+                ConfigError::ParseError(format!("Invalid runner glob pattern '{key}': {e}"))
+            })?;
+        }
+
         Ok(())
     }
 
@@ -367,6 +417,12 @@ impl Config {
 
     pub fn is_test_file(&self, path: &Path) -> bool {
         let normalized = normalize_path(path);
+        if normalized
+            .split('/')
+            .any(|component| component == "__mocks__")
+        {
+            return false;
+        }
         Self::matches_glob(&self.test_glob, &self.test_patterns, &normalized)
     }
 
@@ -704,5 +760,132 @@ mod tests {
         let mut changed = Config::default();
         changed.asset_extensions.push(".png".to_string());
         assert_ne!(base, changed.fingerprint());
+    }
+
+    #[test]
+    fn test_expanded_global_and_package_global_dependencies() {
+        let config = Config::default();
+
+        for path in [
+            "tsconfig.spec.json",
+            "vite.config.ts",
+            "playwright.config.ts",
+            ".babelrc",
+            ".babelrc.json",
+            ".swcrc",
+            ".scopetestrc.json",
+        ] {
+            assert!(
+                config.is_global_dependency(Path::new(path)),
+                "expected {path} to be a global dependency"
+            );
+        }
+        assert!(!config.is_global_dependency(Path::new("packages/app/vite.config.ts")));
+        assert!(!config.is_global_dependency(Path::new("packages/app/.scopetestrc.json")));
+
+        for path in [
+            "packages/app/tsconfig.spec.json",
+            "packages/app/vite.config.ts",
+            "packages/app/playwright.config.ts",
+            "packages/app/.babelrc",
+            "packages/app/.babelrc.json",
+            "packages/app/.swcrc",
+        ] {
+            assert!(
+                config.is_package_global_dependency(Path::new(path)),
+                "expected {path} to be a package global dependency"
+            );
+        }
+        assert!(!config.is_package_global_dependency(Path::new("packages/app/.scopetestrc.json")));
+    }
+
+    #[test]
+    fn test_expanded_test_patterns_and_mocks_exclusion() {
+        let config = Config::default();
+
+        for path in [
+            "src/foo.spec.mts",
+            "src/foo.test.mts",
+            "src/foo.spec.cts",
+            "src/foo.test.cts",
+            "src/foo.spec.mjs",
+            "src/foo.test.mjs",
+            "src/foo.spec.cjs",
+            "src/foo.test.cjs",
+            "src/Component.spec.vue",
+            "src/Component.test.vue",
+            "__tests__/a.ts",
+            "src/__tests__/a.ts",
+            "src/__tests__/nested/a.tsx",
+            "src/__tests__/a.mts",
+            "src/__tests__/a.cts",
+            "src/__tests__/a.js",
+            "src/__tests__/a.jsx",
+            "src/__tests__/a.mjs",
+            "src/__tests__/a.cjs",
+            "src/__tests__/my__mocks__.ts",
+        ] {
+            assert!(
+                config.is_test_file(Path::new(path)),
+                "expected {path} to be recognized as a test file"
+            );
+        }
+
+        for path in [
+            "__tests__/__mocks__/a.ts",
+            "src/__tests__/__mocks__/foo.ts",
+            "src\\__tests__\\__mocks__\\foo.ts",
+            "src/__mocks__/foo.spec.ts",
+            "__mocks__/foo.test.mts",
+        ] {
+            assert!(
+                !config.is_test_file(Path::new(path)),
+                "expected {path} NOT to be recognized as a test file"
+            );
+        }
+    }
+
+    #[test]
+    fn test_runner_glob_validation() {
+        let mut config = Config::default();
+        config
+            .runners
+            .insert("packages/[".to_string(), "npx vitest run".to_string());
+        let err = config.compile().unwrap_err();
+        assert!(matches!(err, ConfigError::ParseError(_)));
+        assert!(err.to_string().contains("Invalid runner glob pattern"));
+
+        for empty_key in ["", "   ", "./"] {
+            let mut empty_cfg = Config::default();
+            empty_cfg
+                .runners
+                .insert(empty_key.to_string(), "npx jest".to_string());
+            let err = empty_cfg.compile().unwrap_err();
+            assert!(
+                matches!(err, ConfigError::ParseError(_)),
+                "expected ParseError for runner key {empty_key:?}"
+            );
+        }
+
+        let temp = TempDir::new().unwrap();
+        std::fs::write(
+            temp.path().join(CONFIG_FILE),
+            r#"{"runners": {"packages/[": "npx vitest run"}}"#,
+        )
+        .unwrap();
+        let err = Config::load(temp.path()).unwrap_err();
+        assert!(matches!(err, ConfigError::ParseError(_)));
+
+        let mut valid_cfg = Config::default();
+        valid_cfg
+            .runners
+            .insert("packages/web/**".to_string(), "npx vitest run".to_string());
+        valid_cfg
+            .runners
+            .insert("packages/api".to_string(), "npx jest".to_string());
+        valid_cfg
+            .runners
+            .insert(".".to_string(), "npm test".to_string());
+        valid_cfg.compile().unwrap();
     }
 }

@@ -17,6 +17,10 @@ export interface JsFindAffectedOptions {
   noBarrelExpand?: boolean;
   ignoreTypeImports?: boolean;
   symbolLevel?: boolean;
+  coverageMap?: string;
+  shard?: string;
+  order?: 'alpha' | 'distance';
+  timingReport?: string;
 }
 
 export interface JsAffectedResult {
@@ -38,6 +42,7 @@ export interface JsWhyOptions {
   noCache?: boolean;
   noBarrelExpand?: boolean;
   ignoreTypeImports?: boolean;
+  coverageMap?: string;
 }
 
 export interface JsWhyResult {

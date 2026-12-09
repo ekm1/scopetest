@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::graph::{DependencyGraph, SerializedGraph};
 
-pub const CACHE_VERSION: u32 = 2;
+pub const CACHE_VERSION: u32 = 3;
 const CACHE_DIR: &str = ".scopetest";
 const CACHE_FILE: &str = "cache.bin";
 
@@ -261,5 +261,12 @@ mod tests {
         assert_eq!(cache.cache_file_size(), None);
         // Invalidating when already absent should succeed cleanly
         cache.invalidate().unwrap();
+    }
+
+    #[test]
+    fn test_cache_version_is_3() {
+        assert_eq!(CACHE_VERSION, 3);
+        let graph = DependencyGraph::new();
+        assert_eq!(graph.serialize().version, CACHE_VERSION);
     }
 }

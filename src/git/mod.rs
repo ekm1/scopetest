@@ -170,7 +170,7 @@ impl GitChangeDetector {
         "main".to_string()
     }
 
-    pub fn merge_base(&self, base_ref: &str) -> Result<String, GitError> {
+    pub fn merge_base_checked(&self, base_ref: &str) -> Result<(String, bool), GitError> {
         if !self.ref_exists(base_ref) {
             return Err(GitError::InvalidRef(base_ref.to_string()));
         }
@@ -184,12 +184,19 @@ impl GitChangeDetector {
         if output.status.success() {
             let sha = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if !sha.is_empty() {
-                return Ok(sha);
+                return Ok((sha, false));
             }
         }
 
         // Shallow clones or unrelated histories may lack a merge base; fall back to base_ref.
-        Ok(base_ref.to_string())
+        eprintln!(
+            "Warning: could not find merge-base between '{base_ref}' and HEAD (shallow clone or unrelated history); diffing directly against '{base_ref}' may include unrelated commits. In CI, use fetch-depth: 0 or `git fetch --unshallow`."
+        );
+        Ok((base_ref.to_string(), true))
+    }
+
+    pub fn merge_base(&self, base_ref: &str) -> Result<String, GitError> {
+        self.merge_base_checked(base_ref).map(|(r, _)| r)
     }
 
     pub fn detect_changes(&self, base_ref: &str) -> Result<ChangeSet, GitError> {
@@ -897,6 +904,42 @@ mod tests {
         let detector = GitChangeDetector::new(repo.path().to_path_buf()).unwrap();
         let mb = detector.merge_base("shallow-base").unwrap();
         assert_eq!(mb, "shallow-base");
+    }
+
+    #[test]
+    fn test_real_repo_merge_base_checked_normal_and_orphan() {
+        let repo = init_repo();
+        fs::write(repo.path().join("base.ts"), "export const base = 1;\n").unwrap();
+        git_cmd(repo.path(), &["add", "."]);
+        git_cmd(repo.path(), &["commit", "-m", "base commit"]);
+        let fork_sha = git_cmd(repo.path(), &["rev-parse", "HEAD"]);
+
+        git_cmd(repo.path(), &["checkout", "-b", "feature"]);
+        fs::write(repo.path().join("feature.ts"), "export const f = 1;\n").unwrap();
+        git_cmd(repo.path(), &["add", "."]);
+        git_cmd(repo.path(), &["commit", "-m", "feature commit"]);
+
+        let detector = GitChangeDetector::new(repo.path().to_path_buf()).unwrap();
+        let (resolved, used_fallback) = detector.merge_base_checked("main").unwrap();
+        assert_eq!(resolved, fork_sha);
+        assert!(!used_fallback);
+
+        git_cmd(repo.path(), &["checkout", "--orphan", "unrelated"]);
+        git_cmd(repo.path(), &["rm", "-rf", "."]);
+        fs::write(repo.path().join("orphan.ts"), "export const o = 1;\n").unwrap();
+        git_cmd(repo.path(), &["add", "."]);
+        git_cmd(repo.path(), &["commit", "-m", "orphan commit"]);
+
+        git_cmd(repo.path(), &["checkout", "feature"]);
+
+        let (resolved_fallback, used_fallback) = detector.merge_base_checked("unrelated").unwrap();
+        assert_eq!(resolved_fallback, "unrelated");
+        assert!(used_fallback);
+
+        assert_eq!(
+            detector.merge_base_checked("refs/heads/nonexistent"),
+            Err(GitError::InvalidRef("refs/heads/nonexistent".to_string()))
+        );
     }
 
     #[test]

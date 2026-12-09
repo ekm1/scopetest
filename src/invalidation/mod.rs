@@ -30,6 +30,41 @@ const DEPENDENCY_PACKAGE_KEYS: &[&str] = &[
     "optionalDependencies",
 ];
 
+const TOOLCHAIN_EXACT_DEPS: &[&str] = &[
+    "jest",
+    "vitest",
+    "typescript",
+    "ts-jest",
+    "ts-node",
+    "tsx",
+    "swc-node",
+    "jsdom",
+    "happy-dom",
+    "playwright",
+    "cypress",
+    "vite",
+    "webpack",
+    "rspack",
+    "esbuild",
+    "rollup",
+    "babel-jest",
+    "@swc/core",
+    "@swc/jest",
+];
+
+const TOOLCHAIN_DEP_PREFIXES: &[&str] = &[
+    "@types/",
+    "@jest/",
+    "@vitest/",
+    "@babel/",
+    "babel-",
+    "@swc/",
+    "@playwright/",
+    "@testing-library/",
+    "jest-",
+    "vitest-",
+];
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InvalidationResult {
     pub run_all: bool,
@@ -125,22 +160,65 @@ pub fn evaluate_invalidation(
                 match diff_package_json_deps(&old_str, &new_str) {
                     PackageJsonDiff::NoChanges => {}
                     PackageJsonDiff::DepsChanged(changed_npm_pkgs) => {
-                        let matched_any = add_external_dep_affected_files(
-                            root,
-                            resolver,
-                            graph,
-                            &owner,
-                            &changed_npm_pkgs,
-                            &mut result,
-                        );
-                        if matched_any {
-                            let mut sorted_pkgs: Vec<String> =
-                                changed_npm_pkgs.into_iter().collect();
-                            sorted_pkgs.sort();
-                            push_unique_reason(
-                                &mut reasons,
-                                format!("Updated package dependencies: {}", sorted_pkgs.join(", ")),
+                        let mut matched: Vec<String> = changed_npm_pkgs
+                            .iter()
+                            .filter(|pkg| is_toolchain_dependency(pkg))
+                            .cloned()
+                            .collect();
+                        matched.sort();
+
+                        if !matched.is_empty() {
+                            match owner {
+                                OwnerPackage::Root => {
+                                    return InvalidationResult {
+                                        run_all: true,
+                                        reason: Some(format!(
+                                            "Toolchain/test dependency updated in package.json: {}",
+                                            matched.join(", ")
+                                        )),
+                                        affected_packages: Vec::new(),
+                                        extra_affected_files: HashSet::new(),
+                                    };
+                                }
+                                OwnerPackage::Workspace(_) => {
+                                    invalidate_package_files(
+                                        root,
+                                        resolver,
+                                        graph,
+                                        &owner,
+                                        &mut result,
+                                    );
+                                    push_unique_reason(
+                                        &mut reasons,
+                                        format!(
+                                            "Toolchain/test dependency updated in {}: {}",
+                                            rel_path.display(),
+                                            matched.join(", ")
+                                        ),
+                                    );
+                                }
+                            }
+                        } else {
+                            let matched_any = add_external_dep_affected_files(
+                                root,
+                                resolver,
+                                graph,
+                                &owner,
+                                &changed_npm_pkgs,
+                                &mut result,
                             );
+                            if matched_any {
+                                let mut sorted_pkgs: Vec<String> =
+                                    changed_npm_pkgs.into_iter().collect();
+                                sorted_pkgs.sort();
+                                push_unique_reason(
+                                    &mut reasons,
+                                    format!(
+                                        "Updated package dependencies: {}",
+                                        sorted_pkgs.join(", ")
+                                    ),
+                                );
+                            }
                         }
                     }
                     PackageJsonDiff::StructuralChange(keys) => {
@@ -547,6 +625,13 @@ fn push_unique_reason(reasons: &mut Vec<String>, reason: String) {
     if !reasons.contains(&reason) {
         reasons.push(reason);
     }
+}
+
+fn is_toolchain_dependency(pkg: &str) -> bool {
+    TOOLCHAIN_EXACT_DEPS.contains(&pkg)
+        || TOOLCHAIN_DEP_PREFIXES
+            .iter()
+            .any(|prefix| pkg.starts_with(prefix))
 }
 
 fn is_in_node_modules(path: &Path) -> bool {
@@ -1390,6 +1475,346 @@ mod tests {
                 PathBuf::from("packages/ui/src/btn.test.ts"),
                 PathBuf::from("packages/app/src/app.test.ts"),
             ])
+        );
+    }
+
+    #[test]
+    fn test_is_toolchain_dependency_matches_exact_and_prefixes() {
+        for pkg in [
+            "jest",
+            "vitest",
+            "typescript",
+            "ts-jest",
+            "ts-node",
+            "tsx",
+            "swc-node",
+            "jsdom",
+            "happy-dom",
+            "playwright",
+            "cypress",
+            "vite",
+            "webpack",
+            "rspack",
+            "esbuild",
+            "rollup",
+            "babel-jest",
+            "@swc/core",
+            "@swc/jest",
+            "@types/node",
+            "@types/react",
+            "@jest/globals",
+            "@vitest/coverage-v8",
+            "@babel/core",
+            "babel-loader",
+            "@swc/helpers",
+            "@playwright/test",
+            "@testing-library/react",
+            "jest-environment-jsdom",
+            "vitest-canvas-mock",
+        ] {
+            assert!(
+                is_toolchain_dependency(pkg),
+                "expected toolchain dep: {pkg}"
+            );
+        }
+
+        for pkg in ["lodash", "react", "eslint", "prettier", "zod", "axios"] {
+            assert!(
+                !is_toolchain_dependency(pkg),
+                "did not expect toolchain dep: {pkg}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_toolchain_dev_dependency_bump_in_root_triggers_run_all_while_lodash_stays_selective() {
+        let repo = init_repo();
+        let root = repo.path();
+
+        fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "app",
+                "dependencies": {
+                    "lodash": "^4.17.20",
+                    "react": "^18.0.0"
+                },
+                "devDependencies": {
+                    "jest": "^29.0.0",
+                    "@types/node": "^20.0.0",
+                    "typescript": "^5.4.0",
+                    "eslint": "^9.0.0",
+                    "prettier": "^3.0.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/lodash_user.ts"),
+            "import { debounce } from 'lodash'; export const f = debounce;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lodash_user.spec.ts"),
+            "import { f } from './lodash_user'; export const t = f;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/react_user.ts"),
+            "import React from 'react'; export const r = React;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/react_user.spec.ts"),
+            "import { r } from './react_user'; export const t = r;",
+        )
+        .unwrap();
+
+        git_cmd(root, &["add", "."]);
+        git_cmd(root, &["commit", "-m", "initial"]);
+
+        let config = Config::default();
+        let graph = GraphBuilder::new(root.to_path_buf(), config.clone())
+            .build()
+            .unwrap();
+        let resolver = PathResolver::new(root.to_path_buf());
+        let detector = GitChangeDetector::new(root.to_path_buf()).unwrap();
+        let pkg_changes = ChangeSet {
+            modified: vec![PathBuf::from("package.json")],
+            ..Default::default()
+        };
+
+        // 1. Bumping jest, @types/node, or typescript in root package.json triggers run_all = true.
+        for (dep_name, updated_json) in [
+            (
+                "jest",
+                r#"{
+                    "name": "app",
+                    "dependencies": { "lodash": "^4.17.20", "react": "^18.0.0" },
+                    "devDependencies": { "jest": "^29.7.0", "@types/node": "^20.0.0", "typescript": "^5.4.0", "eslint": "^9.0.0", "prettier": "^3.0.0" }
+                }"#,
+            ),
+            (
+                "@types/node",
+                r#"{
+                    "name": "app",
+                    "dependencies": { "lodash": "^4.17.20", "react": "^18.0.0" },
+                    "devDependencies": { "jest": "^29.0.0", "@types/node": "^22.0.0", "typescript": "^5.4.0", "eslint": "^9.0.0", "prettier": "^3.0.0" }
+                }"#,
+            ),
+            (
+                "typescript",
+                r#"{
+                    "name": "app",
+                    "dependencies": { "lodash": "^4.17.20", "react": "^18.0.0" },
+                    "devDependencies": { "jest": "^29.0.0", "@types/node": "^20.0.0", "typescript": "^5.6.0", "eslint": "^9.0.0", "prettier": "^3.0.0" }
+                }"#,
+            ),
+        ] {
+            fs::write(root.join("package.json"), updated_json).unwrap();
+            let inv = evaluate_invalidation(
+                root,
+                &config,
+                &graph,
+                &resolver,
+                Some(&detector),
+                &pkg_changes,
+                Some("HEAD"),
+            );
+            assert!(inv.run_all, "expected run_all for root bump of {dep_name}");
+            let expected_reason =
+                format!("Toolchain/test dependency updated in package.json: {dep_name}");
+            assert_eq!(inv.reason.as_deref(), Some(expected_reason.as_str()));
+        }
+
+        // 2. Bumping unrelated unused devDependencies (eslint, prettier) triggers 0 tests.
+        fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "app",
+                "dependencies": { "lodash": "^4.17.20", "react": "^18.0.0" },
+                "devDependencies": { "jest": "^29.0.0", "@types/node": "^20.0.0", "typescript": "^5.4.0", "eslint": "^9.1.0", "prettier": "^3.3.0" }
+            }"#,
+        )
+        .unwrap();
+        let inv_unused = evaluate_invalidation(
+            root,
+            &config,
+            &graph,
+            &resolver,
+            Some(&detector),
+            &pkg_changes,
+            Some("HEAD"),
+        );
+        assert!(!inv_unused.run_all);
+        assert!(inv_unused.extra_affected_files.is_empty());
+        assert_eq!(inv_unused.reason, None);
+
+        // 3. Bumping dependencies.lodash STILL selectively triggers only lodash importers.
+        fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "app",
+                "dependencies": { "lodash": "^4.17.21", "react": "^18.0.0" },
+                "devDependencies": { "jest": "^29.0.0", "@types/node": "^20.0.0", "typescript": "^5.4.0", "eslint": "^9.0.0", "prettier": "^3.0.0" }
+            }"#,
+        )
+        .unwrap();
+        let inv_lodash = evaluate_invalidation(
+            root,
+            &config,
+            &graph,
+            &resolver,
+            Some(&detector),
+            &pkg_changes,
+            Some("HEAD"),
+        );
+        assert!(!inv_lodash.run_all);
+        assert_eq!(
+            inv_lodash.extra_affected_files,
+            HashSet::from([PathBuf::from("src/lodash_user.ts")])
+        );
+        assert_eq!(
+            inv_lodash.reason.as_deref(),
+            Some("Updated package dependencies: lodash")
+        );
+
+        let finder = AffectedTestFinder::new(&graph);
+        let affected = finder.find_affected_with_options(
+            &pkg_changes,
+            &FindOptions {
+                extra_affected_files: inv_lodash.extra_affected_files,
+                trigger_reason: inv_lodash.reason,
+                run_all: inv_lodash.run_all,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            affected.tests,
+            vec![PathBuf::from("src/lodash_user.spec.ts")]
+        );
+    }
+
+    #[test]
+    fn test_toolchain_dev_dependency_bump_in_workspace_invalidates_only_owning_package() {
+        let repo = init_repo();
+        let root = repo.path();
+
+        fs::write(
+            root.join("package.json"),
+            r#"{"name": "monorepo", "workspaces": ["packages/*"]}"#,
+        )
+        .unwrap();
+
+        let ui_dir = root.join("packages/ui");
+        let app_dir = root.join("packages/app");
+        fs::create_dir_all(ui_dir.join("src")).unwrap();
+        fs::create_dir_all(app_dir.join("src")).unwrap();
+
+        fs::write(
+            ui_dir.join("package.json"),
+            r#"{
+                "name": "@acme/ui",
+                "devDependencies": {
+                    "vitest": "^1.0.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(ui_dir.join("src/button.ts"), "export const Button = 1;").unwrap();
+        fs::write(
+            ui_dir.join("src/button.test.ts"),
+            "import { Button } from './button'; export const t = Button;",
+        )
+        .unwrap();
+
+        fs::write(
+            app_dir.join("package.json"),
+            r#"{
+                "name": "@acme/app",
+                "devDependencies": {
+                    "vitest": "^1.0.0"
+                }
+            }"#,
+        )
+        .unwrap();
+        fs::write(app_dir.join("src/app.ts"), "export const App = 1;").unwrap();
+        fs::write(
+            app_dir.join("src/app.test.ts"),
+            "import { App } from './app'; export const t = App;",
+        )
+        .unwrap();
+
+        git_cmd(root, &["add", "."]);
+        git_cmd(root, &["commit", "-m", "initial"]);
+
+        // Bump devDependencies.vitest in packages/ui/package.json (no file directly imports vitest).
+        fs::write(
+            ui_dir.join("package.json"),
+            r#"{
+                "name": "@acme/ui",
+                "devDependencies": {
+                    "vitest": "^2.0.0"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let config = Config::default();
+        let graph = GraphBuilder::new(root.to_path_buf(), config.clone())
+            .build()
+            .unwrap();
+        let resolver = PathResolver::new(root.to_path_buf());
+        let detector = GitChangeDetector::new(root.to_path_buf()).unwrap();
+        let changes = detector.detect_changes("HEAD").unwrap();
+
+        let inv = evaluate_invalidation(
+            root,
+            &config,
+            &graph,
+            &resolver,
+            Some(&detector),
+            &changes,
+            Some("HEAD"),
+        );
+
+        assert!(!inv.run_all);
+        assert_eq!(inv.affected_packages, vec![PathBuf::from("packages/ui")]);
+        assert_eq!(
+            inv.reason.as_deref(),
+            Some("Toolchain/test dependency updated in packages/ui/package.json: vitest")
+        );
+        assert!(
+            inv.extra_affected_files
+                .contains(&PathBuf::from("packages/ui/src/button.ts"))
+        );
+        assert!(
+            inv.extra_affected_files
+                .contains(&PathBuf::from("packages/ui/src/button.test.ts"))
+        );
+        assert!(
+            !inv.extra_affected_files
+                .contains(&PathBuf::from("packages/app/src/app.ts"))
+        );
+        assert!(
+            !inv.extra_affected_files
+                .contains(&PathBuf::from("packages/app/src/app.test.ts"))
+        );
+
+        let finder = AffectedTestFinder::new(&graph);
+        let affected = finder.find_affected_with_options(
+            &changes,
+            &FindOptions {
+                extra_affected_files: inv.extra_affected_files,
+                trigger_reason: inv.reason,
+                run_all: inv.run_all,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            affected.tests,
+            vec![PathBuf::from("packages/ui/src/button.test.ts")]
         );
     }
 }

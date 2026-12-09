@@ -1,18 +1,22 @@
 //! Dependency graph analytics, visualization exporters, and PR impact reporting.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use petgraph::Direction;
+use petgraph::visit::{EdgeRef, IntoEdgeReferences, NodeIndexable};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::affected::{AffectedResult, AffectedTestFinder, DependencyPath, FindOptions};
-use crate::git::ChangeSet;
+use crate::affected::{AffectedResult, DependencyPath};
 use crate::graph::{DependencyGraph, EdgeData, EdgeKind, FileId, FileNode, NodeKind, SymbolSet};
 use crate::output::OutputFormatter;
 use crate::symbol::ChangedSymbols;
 
 const MAX_ORPHANS_DISPLAY: usize = 25;
+const STRIPE_NODES: usize = 4096;
+const STRIPE_WORDS: usize = STRIPE_NODES / 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlastRadiusEntry {
@@ -46,6 +50,144 @@ pub struct GraphStats {
 pub fn compute_graph_stats(graph: &DependencyGraph, top_n: usize) -> GraphStats {
     let total_files = graph.file_count();
     let total_edges = graph.edge_count();
+    let inner = graph.inner_graph();
+
+    // Compute Tarjan SCCs once and reuse for both circular_dependencies and SCC-DAG bitset DP.
+    let sccs = petgraph::algo::tarjan_scc(inner);
+
+    let mut id_to_compact: Vec<u32> = vec![u32::MAX; inner.node_bound()];
+    let mut compact_nodes: Vec<&FileNode> = Vec::with_capacity(total_files);
+    for id in inner.node_indices() {
+        if let Some(node) = inner.node_weight(id) {
+            id_to_compact[id.index()] = compact_nodes.len() as u32;
+            compact_nodes.push(node);
+        }
+    }
+
+    let num_nodes = compact_nodes.len();
+    let num_sccs = sccs.len();
+    let mut node_to_scc: Vec<u32> = vec![0u32; num_nodes];
+    let mut circular_dependencies: Vec<Vec<PathBuf>> = Vec::new();
+
+    for (scc_idx, scc) in sccs.iter().enumerate() {
+        for &id in scc {
+            let compact_idx = id_to_compact[id.index()];
+            if compact_idx != u32::MAX {
+                node_to_scc[compact_idx as usize] = scc_idx as u32;
+            }
+        }
+
+        if scc.len() > 1 {
+            let mut paths: Vec<PathBuf> = scc
+                .iter()
+                .filter_map(|&id| graph.get_file_path(id).map(Path::to_path_buf))
+                .collect();
+            paths.sort();
+            paths.dedup();
+            if paths.len() > 1 {
+                circular_dependencies.push(paths);
+            }
+        }
+    }
+    circular_dependencies.sort();
+
+    // Build deduplicated SCC condensation DAG in the original edge direction `scc(A) -> scc(B)`
+    // where A depends on B (so A is a dependent of B).
+    // Kahn's topological sort yields SCCs with no incoming dependents first, so pushing
+    // `bits[scc(A)]` forward into `bits[scc(B)]` accumulates exact transitive dependents.
+    let mut orig_adj: Vec<Vec<u32>> = vec![Vec::new(); num_sccs];
+    for edge in inner.edge_references() {
+        let from_compact = id_to_compact[edge.source().index()];
+        let to_compact = id_to_compact[edge.target().index()];
+        if from_compact == u32::MAX || to_compact == u32::MAX {
+            continue;
+        }
+        let scc_from = node_to_scc[from_compact as usize];
+        let scc_to = node_to_scc[to_compact as usize];
+        if scc_from != scc_to {
+            orig_adj[scc_from as usize].push(scc_to);
+        }
+    }
+
+    let mut in_deg: Vec<u32> = vec![0u32; num_sccs];
+    for neighbors in &mut orig_adj {
+        neighbors.sort_unstable();
+        neighbors.dedup();
+        for &to in neighbors.iter() {
+            in_deg[to as usize] += 1;
+        }
+    }
+
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    for (scc_idx, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            queue.push_back(scc_idx as u32);
+        }
+    }
+    let mut dp_order: Vec<u32> = Vec::with_capacity(num_sccs);
+    while let Some(u) = queue.pop_front() {
+        dp_order.push(u);
+        for &v in &orig_adj[u as usize] {
+            in_deg[v as usize] -= 1;
+            if in_deg[v as usize] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+    debug_assert_eq!(dp_order.len(), num_sccs);
+
+    let mut scc_reachable_files: Vec<usize> = vec![0usize; num_sccs];
+    let mut scc_reachable_tests: Vec<usize> = vec![0usize; num_sccs];
+
+    if num_nodes > 0 && num_sccs > 0 {
+        let max_words = num_nodes.min(STRIPE_NODES).div_ceil(64);
+        let mut bits: Vec<u64> = vec![0u64; num_sccs * max_words];
+
+        let mut s_start = 0usize;
+        while s_start < num_nodes {
+            let s_end = (s_start + STRIPE_NODES).min(num_nodes);
+            let words = (s_end - s_start).div_ceil(64);
+            bits[..num_sccs * words].fill(0);
+
+            let mut test_mask = [0u64; STRIPE_WORDS];
+            for (local_idx, &node) in compact_nodes[s_start..s_end].iter().enumerate() {
+                let scc = node_to_scc[s_start + local_idx] as usize;
+                let word = local_idx >> 6;
+                let bit = 1u64 << (local_idx & 63);
+                bits[scc * words + word] |= bit;
+                if is_test_node(node) {
+                    test_mask[word] |= bit;
+                }
+            }
+
+            for &u_u32 in &dp_order {
+                let u = u_u32 as usize;
+                let u_base = u * words;
+
+                let mut files_in_stripe = 0usize;
+                let mut tests_in_stripe = 0usize;
+                for (w, &t_mask) in test_mask.iter().enumerate().take(words) {
+                    let word = bits[u_base + w];
+                    if word != 0 {
+                        files_in_stripe += word.count_ones() as usize;
+                        tests_in_stripe += (word & t_mask).count_ones() as usize;
+                    }
+                }
+                scc_reachable_files[u] += files_in_stripe;
+                scc_reachable_tests[u] += tests_in_stripe;
+
+                for &v_u32 in &orig_adj[u] {
+                    let v = v_u32 as usize;
+                    let v_base = v * words;
+                    for w in 0..words {
+                        bits[v_base + w] |= bits[u_base + w];
+                    }
+                }
+            }
+
+            s_start = s_end;
+        }
+    }
 
     let mut total_tests = 0usize;
     let mut total_sources = 0usize;
@@ -53,11 +195,7 @@ pub fn compute_graph_stats(graph: &DependencyGraph, top_n: usize) -> GraphStats 
     let mut top_blast_radius = Vec::new();
     let mut orphan_sources = Vec::new();
 
-    for id in graph.get_all_files() {
-        let Some(node) = graph.get_file_node(id) else {
-            continue;
-        };
-
+    for (compact_idx, &node) in compact_nodes.iter().enumerate() {
         if is_test_node(node) {
             total_tests += 1;
             continue;
@@ -74,21 +212,9 @@ pub fn compute_graph_stats(graph: &DependencyGraph, top_n: usize) -> GraphStats 
             continue;
         }
 
-        let dependents = graph.get_transitive_dependents(&[id]);
-        let mut reachable_tests = 0usize;
-        let mut reachable_files = 0usize;
-
-        for dep_id in dependents {
-            if dep_id == id {
-                continue;
-            }
-            reachable_files += 1;
-            if let Some(dep_node) = graph.get_file_node(dep_id)
-                && is_test_node(dep_node)
-            {
-                reachable_tests += 1;
-            }
-        }
+        let scc = node_to_scc[compact_idx] as usize;
+        let reachable_files = scc_reachable_files[scc].saturating_sub(1);
+        let reachable_tests = scc_reachable_tests[scc];
 
         if reachable_tests == 0 {
             orphan_sources.push(node.path.clone());
@@ -117,9 +243,11 @@ pub fn compute_graph_stats(graph: &DependencyGraph, top_n: usize) -> GraphStats 
         .map(|(barrel_path, importers)| {
             let norm_path = DependencyGraph::normalize_rel_path(barrel_path);
             let direct_dependent_count = graph
-                .get_file_id(&norm_path)
+                .get_file_id_exact(&norm_path)
                 .or_else(|| graph.get_file_id(barrel_path))
-                .map_or(0, |id| graph.get_dependents(id).len());
+                .map_or(0, |id| {
+                    inner.neighbors_directed(id, Direction::Incoming).count()
+                });
             BarrelImpactEntry {
                 path: norm_path,
                 importer_count: importers.len(),
@@ -135,22 +263,6 @@ pub fn compute_graph_stats(graph: &DependencyGraph, top_n: usize) -> GraphStats 
             .then_with(|| a.path.cmp(&b.path))
     });
     top_barrels.truncate(top_n);
-
-    let mut circular_dependencies: Vec<Vec<PathBuf>> =
-        petgraph::algo::tarjan_scc(graph.inner_graph())
-            .into_iter()
-            .filter(|scc| scc.len() > 1)
-            .filter_map(|scc| {
-                let mut paths: Vec<PathBuf> = scc
-                    .into_iter()
-                    .filter_map(|id| graph.get_file_path(id).map(Path::to_path_buf))
-                    .collect();
-                paths.sort();
-                paths.dedup();
-                (paths.len() > 1).then_some(paths)
-            })
-            .collect();
-    circular_dependencies.sort();
 
     GraphStats {
         total_files,
@@ -479,50 +591,192 @@ pub fn compute_change_drivers(
     ignore_type_only: bool,
     changed_symbols: &HashMap<PathBuf, ChangedSymbols>,
 ) -> Vec<(PathBuf, usize)> {
-    let finder = AffectedTestFinder::new(graph);
-
-    let mut normalized_symbols: HashMap<PathBuf, ChangedSymbols> = HashMap::new();
-    for (path, syms) in changed_symbols {
-        let norm = DependencyGraph::normalize_rel_path(path);
-        normalized_symbols
-            .entry(norm)
-            .and_modify(|existing| merge_changed_symbols(existing, syms))
-            .or_insert_with(|| syms.clone());
-    }
-
-    let mut seen = HashSet::new();
-    let mut drivers = Vec::new();
+    let mut seen = HashSet::with_capacity(changed_paths.len());
+    let mut resolved: Vec<(PathBuf, FileId)> = Vec::new();
 
     for raw_path in changed_paths {
         let norm_path = DependencyGraph::normalize_rel_path(raw_path);
         if !seen.insert(norm_path.clone()) {
             continue;
         }
-
-        let changes = ChangeSet {
-            modified: vec![norm_path.clone()],
-            ..Default::default()
-        };
-
-        let mut single_symbols = HashMap::new();
-        if let Some(syms) = normalized_symbols.get(&norm_path) {
-            single_symbols.insert(norm_path.clone(), syms.clone());
-        }
-
-        let options = FindOptions {
-            ignore_type_only,
-            changed_symbols: single_symbols,
-            ..Default::default()
-        };
-
-        let affected = finder.find_affected_with_options(&changes, &options);
-        if !affected.tests.is_empty() {
-            drivers.push((norm_path, affected.tests.len()));
+        if let Some(id) = resolve_driver_file_id(graph, raw_path, &norm_path) {
+            resolved.push((norm_path, id));
         }
     }
 
+    if resolved.is_empty() {
+        return Vec::new();
+    }
+
+    let mut drivers: Vec<(PathBuf, usize)> = if changed_symbols.is_empty() {
+        let inner = graph.inner_graph();
+        let mut masks: Vec<u64> = vec![0u64; inner.node_bound()];
+        let mut visited: Vec<FileId> = Vec::new();
+        let mut queue: VecDeque<FileId> = VecDeque::new();
+        let mut driver_counts: Vec<usize> = vec![0usize; resolved.len()];
+
+        for (chunk_idx, chunk) in resolved.chunks(64).enumerate() {
+            let chunk_start = chunk_idx * 64;
+            for (bit_idx, &(_, seed_id)) in chunk.iter().enumerate() {
+                if !inner.contains_node(seed_id) {
+                    continue;
+                }
+                let idx = seed_id.index();
+                if masks[idx] == 0 {
+                    visited.push(seed_id);
+                    queue.push_back(seed_id);
+                }
+                masks[idx] |= 1u64 << bit_idx;
+            }
+
+            while let Some(curr) = queue.pop_front() {
+                let curr_mask = masks[curr.index()];
+                for edge in inner.edges_directed(curr, Direction::Incoming) {
+                    if ignore_type_only && matches!(edge.weight().kind, EdgeKind::TypeOnly) {
+                        continue;
+                    }
+                    let dep = edge.source();
+                    let dep_idx = dep.index();
+                    let old_mask = masks[dep_idx];
+                    let new_mask = old_mask | curr_mask;
+                    if new_mask != old_mask {
+                        if old_mask == 0 {
+                            visited.push(dep);
+                        }
+                        masks[dep_idx] = new_mask;
+                        queue.push_back(dep);
+                    }
+                }
+            }
+
+            for &id in &visited {
+                let mask = masks[id.index()];
+                masks[id.index()] = 0;
+                if let Some(node) = inner.node_weight(id)
+                    && is_test_node(node)
+                {
+                    let mut remaining = mask;
+                    while remaining != 0 {
+                        let bit_idx = remaining.trailing_zeros() as usize;
+                        driver_counts[chunk_start + bit_idx] += 1;
+                        remaining &= remaining - 1;
+                    }
+                }
+            }
+            visited.clear();
+        }
+
+        resolved
+            .into_iter()
+            .zip(driver_counts)
+            .filter_map(|((path, _), count)| (count > 0).then_some((path, count)))
+            .collect()
+    } else {
+        let mut normalized_symbols: HashMap<PathBuf, ChangedSymbols> =
+            HashMap::with_capacity(changed_symbols.len());
+        for (path, syms) in changed_symbols {
+            let norm = DependencyGraph::normalize_rel_path(path);
+            normalized_symbols
+                .entry(norm)
+                .and_modify(|existing| merge_changed_symbols(existing, syms))
+                .or_insert_with(|| syms.clone());
+        }
+
+        resolved
+            .into_par_iter()
+            .filter_map(|(norm_path, seed_id)| {
+                let syms = normalized_symbols.get(&norm_path);
+                let count =
+                    count_affected_tests_for_single_seed(graph, seed_id, ignore_type_only, syms);
+                (count > 0).then_some((norm_path, count))
+            })
+            .collect()
+    };
+
     drivers.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     drivers
+}
+
+fn resolve_driver_file_id(
+    graph: &DependencyGraph,
+    raw_path: &Path,
+    norm_path: &Path,
+) -> Option<FileId> {
+    graph.get_file_id_exact(norm_path).or_else(|| {
+        if norm_path.is_absolute() || raw_path.is_absolute() {
+            graph
+                .get_file_id(norm_path)
+                .or_else(|| graph.get_file_id(raw_path))
+        } else {
+            None
+        }
+    })
+}
+
+fn count_affected_tests_for_single_seed(
+    graph: &DependencyGraph,
+    seed_id: FileId,
+    ignore_type_only: bool,
+    changed_symbols: Option<&ChangedSymbols>,
+) -> usize {
+    let inner = graph.inner_graph();
+    let Some(seed_node) = inner.node_weight(seed_id) else {
+        return 0;
+    };
+
+    let mut visited: HashSet<FileId> = HashSet::new();
+    let mut queue: VecDeque<FileId> = VecDeque::new();
+
+    if is_test_node(seed_node) {
+        visited.insert(seed_id);
+        queue.push_back(seed_id);
+    } else {
+        match changed_symbols {
+            Some(ChangedSymbols::None) => return 0,
+            Some(ChangedSymbols::Named(changed_set)) => {
+                for edge in inner.edges_directed(seed_id, Direction::Incoming) {
+                    let dep_id = edge.source();
+                    if dep_id == seed_id {
+                        continue;
+                    }
+                    if ignore_type_only && matches!(edge.weight().kind, EdgeKind::TypeOnly) {
+                        continue;
+                    }
+                    let symbol_matches = match &edge.weight().symbols {
+                        SymbolSet::All => true,
+                        SymbolSet::Named(names) => {
+                            names.iter().any(|name| changed_set.contains(name))
+                        }
+                    };
+                    if symbol_matches && visited.insert(dep_id) {
+                        queue.push_back(dep_id);
+                    }
+                }
+            }
+            Some(ChangedSymbols::All) | None => {
+                visited.insert(seed_id);
+                queue.push_back(seed_id);
+            }
+        }
+    }
+
+    let mut test_count = 0usize;
+    while let Some(curr) = queue.pop_front() {
+        if inner.node_weight(curr).is_some_and(is_test_node) {
+            test_count += 1;
+        }
+        for edge in inner.edges_directed(curr, Direction::Incoming) {
+            if ignore_type_only && matches!(edge.weight().kind, EdgeKind::TypeOnly) {
+                continue;
+            }
+            let dep_id = edge.source();
+            if visited.insert(dep_id) {
+                queue.push_back(dep_id);
+            }
+        }
+    }
+
+    test_count
 }
 
 /// Formats a PR-ready Markdown impact report enriching [`OutputFormatter::format_markdown`]
@@ -1226,5 +1480,241 @@ mod tests {
         let breakdown_pos = md.find("### Impact Breakdown").unwrap();
         let drivers_pos = md.find("### Top Drivers").unwrap();
         assert!(table_pos < breakdown_pos && breakdown_pos < drivers_pos);
+    }
+
+    #[test]
+    fn test_scc_bitset_stats_and_bit_parallel_drivers_match_bruteforce_bfs() {
+        use crate::affected::{AffectedTestFinder, FindOptions};
+        use crate::git::ChangeSet;
+
+        let mut graph = DependencyGraph::new();
+
+        // Build a graph with cycles, diamonds, TypeOnly edges, deleted node holes, and >64 drivers
+        // to exercise multi-chunk 64-bit bit-parallel BFS and SCC condensation DP.
+        let base = graph.add_file(PathBuf::from("src/base.ts"), false);
+        let left = graph.add_file(PathBuf::from("src/diamond_left.ts"), false);
+        let right = graph.add_file(PathBuf::from("src/diamond_right.ts"), false);
+        let top = graph.add_file(PathBuf::from("src/diamond_top.ts"), false);
+
+        // Cycle 1: c1 <-> c2 <-> c3 -> base
+        let c1 = graph.add_file(PathBuf::from("src/c1.ts"), false);
+        let c2 = graph.add_file(PathBuf::from("src/c2.ts"), false);
+        let c3 = graph.add_file(PathBuf::from("src/c3.ts"), false);
+
+        // Cycle 2 containing a test: t_cyc -> s_cyc -> t_cyc
+        let s_cyc = graph.add_file(PathBuf::from("src/s_cyc.ts"), false);
+        let t_cyc = graph.add_file(PathBuf::from("src/t_cyc.spec.ts"), true);
+
+        // Type-only branch
+        let type_leaf = graph.add_file(PathBuf::from("src/type_leaf.ts"), false);
+        let type_mid = graph.add_file(PathBuf::from("src/type_mid.ts"), false);
+        let t_type = graph.add_file(PathBuf::from("src/t_type.spec.ts"), true);
+
+        // Diamond + cycle tests
+        let t_top = graph.add_file(PathBuf::from("src/t_top.spec.ts"), true);
+        let t_c1 = graph.add_file(PathBuf::from("src/t_c1.spec.ts"), true);
+
+        // Create a removed node hole in StableDiGraph indices
+        let deleted = graph.add_file(PathBuf::from("src/deleted.ts"), false);
+        graph.remove_file(deleted);
+
+        // Diamond edges: top -> left -> base, top -> right -> base
+        graph.add_dependency(left, base);
+        graph.add_dependency(right, base);
+        graph.add_dependency(top, left);
+        graph.add_dependency(top, right);
+        graph.add_dependency(t_top, top);
+
+        // Cycle 1 edges with named symbols on one edge
+        graph.add_dependency(c1, c2);
+        graph.add_dependency(c2, c3);
+        graph.add_dependency(c3, c1);
+        graph.add_dependency(c3, base);
+        graph.add_dependency_with_data(
+            t_c1,
+            c1,
+            EdgeData {
+                kind: EdgeKind::Direct,
+                symbols: SymbolSet::Named(vec!["fnA".into()]),
+            },
+        );
+        graph.add_dependency_with_data(
+            left,
+            c2,
+            EdgeData {
+                kind: EdgeKind::Direct,
+                symbols: SymbolSet::Named(vec!["fnB".into()]),
+            },
+        );
+
+        // Cycle 2 edges (source & test mutual dependency)
+        graph.add_dependency(t_cyc, s_cyc);
+        graph.add_dependency(s_cyc, t_cyc);
+
+        // TypeOnly edges: t_type -type-> type_mid -> type_leaf, and top -type-> type_leaf
+        graph.add_dependency(type_mid, type_leaf);
+        graph.add_dependency_with_data(
+            t_type,
+            type_mid,
+            EdgeData {
+                kind: EdgeKind::TypeOnly,
+                symbols: SymbolSet::All,
+            },
+        );
+        graph.add_dependency_with_data(
+            top,
+            type_leaf,
+            EdgeData {
+                kind: EdgeKind::TypeOnly,
+                symbols: SymbolSet::All,
+            },
+        );
+
+        // Add 70 extra source nodes feeding into diamond/tests so drivers span multiple 64-bit chunks
+        let mut all_changed: Vec<PathBuf> = vec![
+            PathBuf::from("src/base.ts"),
+            PathBuf::from("src/diamond_left.ts"),
+            PathBuf::from("src/diamond_right.ts"),
+            PathBuf::from("src/diamond_top.ts"),
+            PathBuf::from("src/c1.ts"),
+            PathBuf::from("src/c2.ts"),
+            PathBuf::from("src/c3.ts"),
+            PathBuf::from("src/s_cyc.ts"),
+            PathBuf::from("src/t_cyc.spec.ts"),
+            PathBuf::from("src/type_leaf.ts"),
+            PathBuf::from("src/type_mid.ts"),
+            PathBuf::from("src/nonexistent.ts"),
+        ];
+
+        for i in 0..70 {
+            let p = PathBuf::from(format!("src/extra_{i:02}.ts"));
+            let id = graph.add_file(p.clone(), false);
+            match i % 4 {
+                0 => graph.add_dependency(base, id),
+                1 => graph.add_dependency(c1, id),
+                2 => graph.add_dependency_with_data(
+                    t_type,
+                    id,
+                    EdgeData {
+                        kind: EdgeKind::TypeOnly,
+                        symbols: SymbolSet::All,
+                    },
+                ),
+                _ => {
+                    // orphan source (no dependent tests)
+                }
+            }
+            all_changed.push(p);
+        }
+
+        // 1. Verify SCC-bitset compute_graph_stats matches brute-force BFS for every source node
+        let stats = compute_graph_stats(&graph, usize::MAX);
+        let mut expected_blast = Vec::new();
+        let mut expected_orphans = Vec::new();
+        for id in graph.get_all_files() {
+            let node = graph.get_file_node(id).unwrap();
+            if is_test_node(node) || node.kind != NodeKind::Source || is_in_node_modules(&node.path)
+            {
+                continue;
+            }
+            let deps = graph.get_transitive_dependents(&[id]);
+            let mut reachable_files = 0usize;
+            let mut reachable_tests = 0usize;
+            for dep_id in deps {
+                if dep_id == id {
+                    continue;
+                }
+                reachable_files += 1;
+                if graph.get_file_node(dep_id).is_some_and(is_test_node) {
+                    reachable_tests += 1;
+                }
+            }
+            if reachable_tests == 0 {
+                expected_orphans.push(node.path.clone());
+            }
+            expected_blast.push(BlastRadiusEntry {
+                path: node.path.clone(),
+                reachable_tests,
+                reachable_files,
+            });
+        }
+        expected_blast.sort_by(|a, b| {
+            b.reachable_tests
+                .cmp(&a.reachable_tests)
+                .then_with(|| b.reachable_files.cmp(&a.reachable_files))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        expected_orphans.sort();
+
+        assert_eq!(stats.top_blast_radius, expected_blast);
+        assert_eq!(stats.orphan_sources, expected_orphans);
+
+        // 2. Verify bit-parallel compute_change_drivers matches brute-force AffectedTestFinder
+        let finder = AffectedTestFinder::new(&graph);
+        let brute_force_drivers = |ignore_type_only: bool,
+                                   syms: &HashMap<PathBuf, ChangedSymbols>|
+         -> Vec<(PathBuf, usize)> {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for raw in &all_changed {
+                let norm = DependencyGraph::normalize_rel_path(raw);
+                if !seen.insert(norm.clone()) {
+                    continue;
+                }
+                let changes = ChangeSet {
+                    modified: vec![norm.clone()],
+                    ..Default::default()
+                };
+                let mut single = HashMap::new();
+                if let Some(s) = syms.get(&norm) {
+                    single.insert(norm.clone(), s.clone());
+                }
+                let res = finder.find_affected_with_options(
+                    &changes,
+                    &FindOptions {
+                        ignore_type_only,
+                        changed_symbols: single,
+                        ..Default::default()
+                    },
+                );
+                if !res.tests.is_empty() {
+                    out.push((norm, res.tests.len()));
+                }
+            }
+            out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            out
+        };
+
+        let empty_syms = HashMap::new();
+        assert_eq!(
+            compute_change_drivers(&graph, &all_changed, false, &empty_syms),
+            brute_force_drivers(false, &empty_syms)
+        );
+        assert_eq!(
+            compute_change_drivers(&graph, &all_changed, true, &empty_syms),
+            brute_force_drivers(true, &empty_syms)
+        );
+
+        // 3. Verify symbol-aware rayon path also matches brute-force AffectedTestFinder
+        let mut sym_map = HashMap::new();
+        sym_map.insert(
+            PathBuf::from("src/c1.ts"),
+            ChangedSymbols::Named(["fnA".to_string()].into_iter().collect()),
+        );
+        sym_map.insert(
+            PathBuf::from("src/c2.ts"),
+            ChangedSymbols::Named(["unusedSym".to_string()].into_iter().collect()),
+        );
+        sym_map.insert(PathBuf::from("src/base.ts"), ChangedSymbols::None);
+        sym_map.insert(PathBuf::from("src/t_cyc.spec.ts"), ChangedSymbols::None);
+
+        assert_eq!(
+            compute_change_drivers(&graph, &all_changed, false, &sym_map),
+            brute_force_drivers(false, &sym_map)
+        );
+        assert_eq!(
+            compute_change_drivers(&graph, &all_changed, true, &sym_map),
+            brute_force_drivers(true, &sym_map)
+        );
     }
 }

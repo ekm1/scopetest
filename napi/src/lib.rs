@@ -7,10 +7,12 @@ use scopetest::analytics;
 use scopetest::builder::GraphBuilder;
 use scopetest::cache::CacheManager;
 use scopetest::config::Config;
+use scopetest::coverage;
 use scopetest::diagnostics;
 use scopetest::git::{ChangeSet, GitChangeDetector};
 use scopetest::graph::DependencyGraph;
 use scopetest::invalidation::evaluate_invalidation;
+use scopetest::shard::{self, ShardSpec, TestOrder, TimingData};
 use scopetest::workspace;
 
 #[napi(object)]
@@ -34,6 +36,10 @@ pub struct JsFindAffectedOptions {
     pub no_barrel_expand: Option<bool>,
     pub ignore_type_imports: Option<bool>,
     pub symbol_level: Option<bool>,
+    pub coverage_map: Option<String>,
+    pub shard: Option<String>,
+    pub order: Option<String>,
+    pub timing_report: Option<String>,
 }
 
 #[napi(object)]
@@ -59,6 +65,7 @@ pub struct JsWhyOptions {
     pub no_cache: Option<bool>,
     pub no_barrel_expand: Option<bool>,
     pub ignore_type_imports: Option<bool>,
+    pub coverage_map: Option<String>,
 }
 
 #[napi(object)]
@@ -104,7 +111,10 @@ fn load_graph_with_builder(
             let update = builder
                 .update_incremental(&mut graph)
                 .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-            if update.updated_count > 0 || !update.deleted_dependents.is_empty() {
+            if update.updated_count > 0
+                || !update.deleted_dependents.is_empty()
+                || update.metadata_refreshed
+            {
                 let _ = cache.save(&graph);
             }
             return Ok((graph, update.deleted_dependents));
@@ -174,6 +184,47 @@ fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn resolve_existing_or_root_path(root: &Path, input: &Path) -> PathBuf {
+    if input.is_absolute() {
+        return input.to_path_buf();
+    }
+
+    let from_root = root.join(input);
+    if from_root.exists() {
+        return from_root;
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let from_cwd = cwd.join(input);
+        if from_cwd.exists() {
+            return from_cwd;
+        }
+    }
+
+    from_root
+}
+
+fn apply_coverage_map(
+    root: &Path,
+    graph: &mut DependencyGraph,
+    coverage_map: Option<&str>,
+) -> napi::Result<()> {
+    let Some(raw_path) = coverage_map else {
+        return Ok(());
+    };
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(napi::Error::from_reason(
+            "coverageMap path must not be empty",
+        ));
+    }
+    let resolved = resolve_existing_or_root_path(root, Path::new(trimmed));
+    let edges = coverage::load_coverage_edges(&resolved, root)
+        .map_err(|e| napi::Error::from_reason(e.to_string()))?;
+    coverage::merge_coverage_into_graph(graph, root, &edges);
+    Ok(())
+}
+
 /// Builds the full dependency graph for `root`, saves the cache, and returns summary counts.
 #[napi]
 pub fn build_graph(root: String, no_barrel_expand: Option<bool>) -> napi::Result<JsBuildResult> {
@@ -203,6 +254,16 @@ pub fn build_graph(root: String, no_barrel_expand: Option<bool>) -> napi::Result
 /// Finds tests, source files, and workspace packages affected by git or explicit file changes.
 #[napi]
 pub fn find_affected(options: JsFindAffectedOptions) -> napi::Result<JsAffectedResult> {
+    let test_order: TestOrder = match options.order.as_deref() {
+        Some(raw) => raw.parse().map_err(napi::Error::from_reason)?,
+        None => TestOrder::Alpha,
+    };
+    let shard_spec: Option<ShardSpec> = options
+        .shard
+        .as_deref()
+        .map(|s| s.parse::<ShardSpec>().map_err(napi::Error::from_reason))
+        .transpose()?;
+
     let root = resolve_root(&options.root)?;
     let config = load_config(&root, options.no_barrel_expand)?;
     let no_cache = options.no_cache.unwrap_or(false);
@@ -213,7 +274,9 @@ pub fn find_affected(options: JsFindAffectedOptions) -> napi::Result<JsAffectedR
 
     let cache = CacheManager::new(&root);
     let builder = GraphBuilder::new(root.clone(), config.clone());
-    let (graph, deleted_dependents) = load_graph_with_builder(&builder, &config, &cache, no_cache)?;
+    let (mut graph, deleted_dependents) =
+        load_graph_with_builder(&builder, &config, &cache, no_cache)?;
+    apply_coverage_map(&root, &mut graph, options.coverage_map.as_deref())?;
 
     let (changes, git_opt, effective_base_ref) = if let Some(files) = options.files {
         if staged || options.base.is_some() || options.since.is_some() {
@@ -264,8 +327,26 @@ pub fn find_affected(options: JsFindAffectedOptions) -> napi::Result<JsAffectedR
         trigger_reason: invalidation.reason,
         changed_symbols,
     };
-    let result = finder.find_affected_with_options(&changes, &find_options);
+    let mut result = finder.find_affected_with_options(&changes, &find_options);
     let (total_tests, total_sources) = finder.get_totals();
+
+    result.tests = shard::order_tests(&result.tests, &result.distances, test_order);
+
+    if let Some(spec) = shard_spec {
+        let timing_data = if let Some(ref timing_path) = options.timing_report {
+            let trimmed = timing_path.trim();
+            if trimmed.is_empty() {
+                return Err(napi::Error::from_reason(
+                    "timingReport path must not be empty",
+                ));
+            }
+            let resolved = resolve_existing_or_root_path(&root, Path::new(trimmed));
+            Some(TimingData::from_file(&resolved, &root).map_err(napi::Error::from_reason)?)
+        } else {
+            None
+        };
+        result.tests = shard::shard_tests(&result.tests, spec, timing_data.as_ref());
+    }
 
     let workspaces = workspace::discover_workspaces(&root, builder.resolver());
     let mut package_files = Vec::with_capacity(result.tests.len() + result.sources.len());
@@ -299,7 +380,8 @@ pub fn why(options: JsWhyOptions) -> napi::Result<JsWhyResult> {
 
     let cache = CacheManager::new(&root);
     let builder = GraphBuilder::new(root.clone(), config.clone());
-    let (graph, _) = load_graph_with_builder(&builder, &config, &cache, no_cache)?;
+    let (mut graph, _) = load_graph_with_builder(&builder, &config, &cache, no_cache)?;
+    apply_coverage_map(&root, &mut graph, options.coverage_map.as_deref())?;
 
     let (changes, _, _) = detect_git_changes(
         &root,

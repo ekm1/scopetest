@@ -91,6 +91,7 @@ pub struct ParsedFile {
     pub imports: Vec<ImportInfo>,
     pub exports: FileExports,
     pub warnings: Vec<String>,
+    pub framework_assets: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -111,19 +112,45 @@ struct NamespaceImportRecord {
 struct ImportExportExtractor {
     imports: Vec<ImportInfo>,
     exports: FileExports,
+    warnings: Vec<String>,
+    framework_assets: Vec<String>,
     local_imports: HashMap<String, LocalImportBinding>,
     namespace_imports: Vec<NamespaceImportRecord>,
+    captured_worker_url_spans: Vec<Span>,
     ts_module_depth: usize,
+    extract_angular_assets: bool,
 }
 
 impl ImportExportExtractor {
-    fn new() -> Self {
+    fn new(extract_angular_assets: bool) -> Self {
         Self {
             imports: Vec::new(),
             exports: FileExports::default(),
+            warnings: Vec::new(),
+            framework_assets: Vec::new(),
             local_imports: HashMap::new(),
             namespace_imports: Vec::new(),
+            captured_worker_url_spans: Vec::new(),
             ts_module_depth: 0,
+            extract_angular_assets,
+        }
+    }
+
+    fn push_framework_asset(&mut self, raw: String) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !self
+            .framework_assets
+            .iter()
+            .any(|existing| existing == trimmed)
+        {
+            if trimmed.len() == raw.len() {
+                self.framework_assets.push(raw);
+            } else {
+                self.framework_assets.push(trimmed.to_string());
+            }
         }
     }
 
@@ -223,8 +250,15 @@ impl ImportExportExtractor {
         if let Expression::Identifier(ident) = call.callee.get_inner_expression()
             && ident.name == "require"
         {
-            if let Some(source) = call.arguments.first().and_then(extract_static_string_arg) {
-                self.push_whole_module_import(source, ImportType::Require, call.span);
+            if let Some(arg) = call.arguments.first() {
+                if let Some(source) = extract_static_string_arg(arg) {
+                    self.push_whole_module_import(source, ImportType::Require, call.span);
+                } else {
+                    self.warnings.push(format!(
+                        "Dynamic require with non-static specifier at byte {} cannot be statically resolved; consider --coverage-map",
+                        call.span.start
+                    ));
+                }
             }
             return;
         }
@@ -562,6 +596,11 @@ impl<'a> Visit<'a> for ImportExportExtractor {
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
         if let Some(source) = extract_static_string_expr(&it.source) {
             self.push_whole_module_import(source, ImportType::DynamicImport, it.span);
+        } else {
+            self.warnings.push(format!(
+                "Dynamic import with non-static specifier at byte {} cannot be statically resolved; consider --coverage-map",
+                it.span.start
+            ));
         }
         walk::walk_import_expression(self, it);
     }
@@ -572,10 +611,58 @@ impl<'a> Visit<'a> for ImportExportExtractor {
     }
 
     fn visit_new_expression(&mut self, it: &NewExpression<'a>) {
-        if let Some(source) = extract_worker_url_source(it) {
+        if let Some((source, url_span)) = extract_worker_url_source(it) {
+            self.captured_worker_url_spans.push(url_span);
             self.push_whole_module_import(source, ImportType::Worker, it.span);
+        } else if let Some(pos) = self
+            .captured_worker_url_spans
+            .iter()
+            .position(|&s| s == it.span)
+        {
+            self.captured_worker_url_spans.swap_remove(pos);
+        } else if let Some(source) = extract_import_meta_url_source(it) {
+            self.push_whole_module_import(source, ImportType::DynamicImport, it.span);
         }
         walk::walk_new_expression(self, it);
+    }
+
+    fn visit_decorator(&mut self, it: &Decorator<'a>) {
+        if self.extract_angular_assets
+            && let Expression::CallExpression(call) = it.expression.get_inner_expression()
+            && is_component_callee(&call.callee)
+            && let Some(arg0) = call.arguments.first().and_then(|a| a.as_expression())
+            && let Expression::ObjectExpression(obj) = arg0.get_inner_expression()
+        {
+            for prop_kind in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(prop) = prop_kind else {
+                    continue;
+                };
+                let Some(key_name) = property_key_name(&prop.key) else {
+                    continue;
+                };
+                match key_name.as_str() {
+                    "templateUrl" | "styleUrl" => {
+                        if let Some(val) = extract_static_string_expr(&prop.value) {
+                            self.push_framework_asset(val);
+                        }
+                    }
+                    "styleUrls" => {
+                        if let Expression::ArrayExpression(arr) = prop.value.get_inner_expression()
+                        {
+                            for elem in &arr.elements {
+                                if let Some(val) =
+                                    elem.as_expression().and_then(extract_static_string_expr)
+                                {
+                                    self.push_framework_asset(val);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        walk::walk_decorator(self, it);
     }
 }
 
@@ -698,7 +785,7 @@ fn is_spyon_callee(callee: &Expression<'_>) -> bool {
         )
 }
 
-fn extract_worker_url_source(expr: &NewExpression<'_>) -> Option<String> {
+fn extract_worker_url_source(expr: &NewExpression<'_>) -> Option<(String, Span)> {
     let Expression::Identifier(callee_id) = expr.callee.get_inner_expression() else {
         return None;
     };
@@ -709,13 +796,18 @@ fn extract_worker_url_source(expr: &NewExpression<'_>) -> Option<String> {
     let Expression::NewExpression(url_new) = arg0.get_inner_expression() else {
         return None;
     };
-    let Expression::Identifier(url_id) = url_new.callee.get_inner_expression() else {
+    let source = extract_import_meta_url_source(url_new)?;
+    Some((source, url_new.span))
+}
+
+fn extract_import_meta_url_source(expr: &NewExpression<'_>) -> Option<String> {
+    let Expression::Identifier(url_id) = expr.callee.get_inner_expression() else {
         return None;
     };
-    if url_id.name != "URL" || url_new.arguments.len() < 2 {
+    if url_id.name != "URL" || expr.arguments.len() < 2 {
         return None;
     }
-    let arg1 = url_new.arguments[1].as_expression()?;
+    let arg1 = expr.arguments[1].as_expression()?;
     let Some(MemberExpression::StaticMemberExpression(meta_url)) = arg1.get_member_expr() else {
         return None;
     };
@@ -726,7 +818,39 @@ fn extract_worker_url_source(expr: &NewExpression<'_>) -> Option<String> {
     {
         return None;
     }
-    extract_static_string_arg(&url_new.arguments[0])
+    extract_static_string_arg(&expr.arguments[0])
+}
+
+fn is_typescript_source_file(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = file_name.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") || lower.ends_with(".d.cts") {
+        return false;
+    }
+    lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts")
+}
+
+fn is_component_callee(callee: &Expression<'_>) -> bool {
+    let inner = callee.get_inner_expression();
+    if let Expression::Identifier(id) = inner {
+        return id.name == "Component";
+    }
+    if let Some(MemberExpression::StaticMemberExpression(member)) = inner.get_member_expr() {
+        return member.property.name == "Component";
+    }
+    false
+}
+
+fn property_key_name(key: &PropertyKey<'_>) -> Option<String> {
+    match key {
+        PropertyKey::StaticIdentifier(id) => Some(id.name.to_string()),
+        PropertyKey::StaticStringLiteral(lit) | PropertyKey::StringLiteral(lit) => {
+            Some(string_lit_to_string(lit))
+        }
+        _ => None,
+    }
 }
 
 fn extract_static_string_arg(arg: &Argument<'_>) -> Option<String> {
@@ -1050,8 +1174,9 @@ pub fn parse_file_full(path: &Path) -> Result<ParsedFile, ParseError> {
 
 pub fn parse_source_full(source: &str, path: &Path) -> Result<ParsedFile, ParseError> {
     let allocator = Allocator::default();
+    let is_sfc = crate::frameworks::is_sfc_file(path);
     let sfc_extracted: Option<String>;
-    let (effective_source, source_type) = if crate::frameworks::is_sfc_file(path) {
+    let (effective_source, source_type) = if is_sfc {
         let is_ts = crate::frameworks::sfc_uses_typescript(source);
         sfc_extracted = Some(crate::frameworks::extract_sfc_scripts(source));
         let st = if is_ts {
@@ -1088,9 +1213,12 @@ pub fn parse_source_full(source: &str, path: &Path) -> Result<ParsedFile, ParseE
         ));
     }
 
-    let warnings: Vec<String> = result.diagnostics.iter().map(|e| e.to_string()).collect();
+    let mut warnings: Vec<String> = result.diagnostics.iter().map(|e| e.to_string()).collect();
 
-    let mut extractor = ImportExportExtractor::new();
+    let extract_angular_assets =
+        !is_sfc && is_typescript_source_file(path) && effective_source.contains("@Component");
+
+    let mut extractor = ImportExportExtractor::new(extract_angular_assets);
     extractor.visit_program(&result.program);
 
     if !extractor.namespace_imports.is_empty() {
@@ -1100,10 +1228,13 @@ pub fn parse_source_full(source: &str, path: &Path) -> Result<ParsedFile, ParseE
         extractor.narrow_namespaces(&semantic_ret.semantic);
     }
 
+    warnings.extend(extractor.warnings);
+
     Ok(ParsedFile {
         imports: extractor.imports,
         exports: extractor.exports,
         warnings,
+        framework_assets: extractor.framework_assets,
     })
 }
 
@@ -1769,5 +1900,107 @@ mod tests {
 
         let fatal = parse_source_full("const x = (((", Path::new("broken.ts"));
         assert!(matches!(fatal, Err(ParseError::SyntaxError(_))));
+    }
+
+    #[test]
+    fn test_standalone_new_url_import_meta_and_worker_not_duplicated() {
+        let parsed = parse_ts_full(
+            r#"
+            const dataUrl = new URL('./data.json', import.meta.url);
+            const tplUrl = new URL(`./schema.json`, import.meta.url);
+            const worker = new Worker(new URL('./w.ts', import.meta.url));
+            const remote = new URL('https://example.com/api');
+            const relativeToOther = new URL('./ignored.json', baseUrl);
+        "#,
+        );
+        assert!(parsed.warnings.is_empty());
+        assert_eq!(parsed.imports.len(), 3);
+
+        assert_eq!(parsed.imports[0].source, "./data.json");
+        assert_eq!(parsed.imports[0].import_type, ImportType::DynamicImport);
+        assert!(parsed.imports[0].is_namespace);
+
+        assert_eq!(parsed.imports[1].source, "./schema.json");
+        assert_eq!(parsed.imports[1].import_type, ImportType::DynamicImport);
+        assert!(parsed.imports[1].is_namespace);
+
+        assert_eq!(parsed.imports[2].source, "./w.ts");
+        assert_eq!(parsed.imports[2].import_type, ImportType::Worker);
+        assert!(parsed.imports[2].is_namespace);
+    }
+
+    #[test]
+    fn test_dynamic_import_and_require_warnings() {
+        let parsed = parse_ts_full(
+            r#"
+            async function load(name: string) {
+                const a = await import(`./plugins/${name}`);
+                const b = require(name);
+                const c = await import('./static-ok');
+                const d = require('./static-req');
+                return [a, b, c, d];
+            }
+        "#,
+        );
+        assert_eq!(parsed.imports.len(), 2);
+        assert_eq!(parsed.imports[0].source, "./static-ok");
+        assert_eq!(parsed.imports[1].source, "./static-req");
+
+        assert_eq!(parsed.warnings.len(), 2);
+        assert!(
+            parsed.warnings[0].contains("Dynamic import with non-static specifier at byte ")
+                && parsed.warnings[0].contains("consider --coverage-map"),
+            "unexpected dynamic import warning: {}",
+            parsed.warnings[0]
+        );
+        assert!(
+            parsed.warnings[1].contains("Dynamic require with non-static specifier at byte ")
+                && parsed.warnings[1].contains("consider --coverage-map"),
+            "unexpected dynamic require warning: {}",
+            parsed.warnings[1]
+        );
+    }
+
+    #[test]
+    fn test_angular_component_framework_assets_single_pass() {
+        let parsed = parse_source_full(
+            r#"
+            import { Component } from '@angular/core';
+
+            @Component({
+                selector: 'app-root',
+                // templateUrl: './commented.html',
+                templateUrl: './app.component.html',
+                styleUrls: ['./a.scss', "./b.css", `./a.scss`],
+                styleUrl: './c.css',
+            })
+            export class AppComponent {}
+        "#,
+            Path::new("src/app/app.component.ts"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            parsed.framework_assets,
+            vec![
+                "./app.component.html".to_string(),
+                "./a.scss".to_string(),
+                "./b.css".to_string(),
+                "./c.css".to_string(),
+            ]
+        );
+
+        let non_ts = parse_source_full(
+            r#"
+            @Component({ templateUrl: './ignored.html' })
+            export class NonTsComponent {}
+        "#,
+            Path::new("src/app/app.component.d.ts"),
+        )
+        .unwrap();
+        assert!(non_ts.framework_assets.is_empty());
+
+        let no_decorator = parse_ts_full("export const x = 1;");
+        assert!(no_decorator.framework_assets.is_empty());
     }
 }

@@ -28,6 +28,7 @@ pub enum BuildError {
 pub struct IncrementalUpdate {
     pub updated_count: usize,
     pub deleted_dependents: HashSet<PathBuf>,
+    pub metadata_refreshed: bool,
 }
 
 struct ParsedEntry {
@@ -92,6 +93,8 @@ impl GraphBuilder {
 
     pub fn config_and_tsconfig_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
+        hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+        hasher.update(&crate::cache::CACHE_VERSION.to_le_bytes());
         hasher.update(&self.config.fingerprint());
         hasher.update(&self.resolver.tsconfig_fingerprint());
         *hasher.finalize().as_bytes()
@@ -177,12 +180,16 @@ impl GraphBuilder {
         graph.set_config_hash(self.config_and_tsconfig_hash());
 
         let mut exports_map: HashMap<PathBuf, FileExports> = HashMap::new();
+        let mut angular_assets: HashMap<PathBuf, Vec<String>> = HashMap::new();
         let mut files_with_imports: Vec<(PathBuf, Vec<ImportInfo>)> =
             Vec::with_capacity(parsed_entries.len());
 
         for entry in parsed_entries {
             graph.add_file_node(entry.node);
             if entry.is_supported {
+                if !entry.parsed.framework_assets.is_empty() {
+                    angular_assets.insert(entry.rel_path.clone(), entry.parsed.framework_assets);
+                }
                 exports_map.insert(entry.rel_path.clone(), entry.parsed.exports);
                 if !entry.parsed.imports.is_empty() {
                     files_with_imports.push((entry.rel_path, entry.parsed.imports));
@@ -201,11 +208,12 @@ impl GraphBuilder {
             self.apply_file_resolutions(&mut graph, &mut analyzer, &file_rel, resolved_imports);
         }
 
-        crate::frameworks::apply_framework_edges(
+        crate::frameworks::apply_framework_edges_for_parsed(
             &self.root,
             &self.config,
             &mut graph,
             &self.resolver,
+            Some(&angular_assets),
         );
 
         Ok(graph)
@@ -223,8 +231,8 @@ impl GraphBuilder {
             .map(|p| DependencyGraph::normalize_rel_path(&p))
             .collect();
 
-        let stale_existing: Vec<PathBuf> = graph
-            .get_stale_files(&self.root)
+        let (stale_raw, metadata_refreshed) = graph.refresh_and_get_stale_files(&self.root);
+        let stale_existing: Vec<PathBuf> = stale_raw
             .into_iter()
             .map(|p| DependencyGraph::normalize_rel_path(&p))
             .filter(|p| {
@@ -260,43 +268,252 @@ impl GraphBuilder {
             .cloned()
             .collect();
 
-        if stale_existing.is_empty() && new_files.is_empty() && deleted_files.is_empty() {
-            return Ok(IncrementalUpdate::default());
+        Ok(self.apply_incremental_changes(
+            graph,
+            stale_existing,
+            new_files,
+            deleted_files,
+            metadata_refreshed,
+            Vec::new(),
+            |_, path, deleted_set| current_set.contains(path) && !deleted_set.contains(path),
+        ))
+    }
+
+    pub fn update_paths(
+        &self,
+        graph: &mut DependencyGraph,
+        changed_rel_paths: &[PathBuf],
+    ) -> Result<IncrementalUpdate, BuildError> {
+        let mut seen_inputs: HashSet<PathBuf> = HashSet::new();
+        let mut stale_existing: Vec<PathBuf> = Vec::new();
+        let mut new_files: Vec<PathBuf> = Vec::new();
+        let mut deleted_files: Vec<PathBuf> = Vec::new();
+        let mut extra_framework_touched: Vec<PathBuf> = Vec::new();
+        let mut metadata_refreshed = false;
+
+        for raw_path in changed_rel_paths {
+            let norm_rel = if raw_path.is_absolute() {
+                if let Ok(stripped) = raw_path.strip_prefix(&self.root) {
+                    DependencyGraph::normalize_rel_path(stripped)
+                } else {
+                    DependencyGraph::normalize_rel_path(&self.resolver.to_relative(raw_path))
+                }
+            } else {
+                DependencyGraph::normalize_rel_path(raw_path)
+            };
+
+            if norm_rel.is_absolute()
+                || norm_rel.as_os_str().is_empty()
+                || norm_rel == Path::new(".")
+                || matches!(
+                    norm_rel.components().next(),
+                    Some(std::path::Component::ParentDir)
+                )
+            {
+                continue;
+            }
+
+            if !seen_inputs.insert(norm_rel.clone()) {
+                continue;
+            }
+
+            let existing_id = graph.get_file_id_exact(&norm_rel);
+            let abs_path = self.root.join(&norm_rel);
+            let meta_opt = std::fs::metadata(&abs_path).ok().filter(|m| m.is_file());
+
+            if let Some(meta) = meta_opt {
+                if self.is_ignored_path(&norm_rel) {
+                    continue;
+                }
+
+                if let Some(id) = existing_id {
+                    let (cur_secs, cur_nanos) = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                        .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+                    let cur_size = meta.len();
+
+                    if let Some((existing_meta, existing_hash)) =
+                        graph.get_file_node(id).map(|node| {
+                            (
+                                (node.mtime_secs, node.mtime_nanos, node.size),
+                                node.content_hash,
+                            )
+                        })
+                    {
+                        match std::fs::read(&abs_path) {
+                            Ok(bytes) => {
+                                let cur_hash = *blake3::hash(&bytes).as_bytes();
+                                if cur_hash != existing_hash {
+                                    stale_existing.push(norm_rel);
+                                } else if (cur_secs, cur_nanos, cur_size) != existing_meta
+                                    && let Some(mut refreshed_node) =
+                                        graph.get_file_node(id).cloned()
+                                {
+                                    refreshed_node.mtime_secs = cur_secs;
+                                    refreshed_node.mtime_nanos = cur_nanos;
+                                    refreshed_node.size = cur_size;
+                                    let outgoing: Vec<(FileId, EdgeData)> = graph
+                                        .get_dependencies_with_edges(id)
+                                        .into_iter()
+                                        .map(|(to, data)| (to, data.clone()))
+                                        .collect();
+                                    graph.update_file_node(refreshed_node);
+                                    for (to, data) in outgoing {
+                                        graph.add_dependency_with_data(id, to, data);
+                                    }
+                                    metadata_refreshed = true;
+                                }
+                            }
+                            Err(_) => {
+                                stale_existing.push(norm_rel);
+                            }
+                        }
+                    }
+                } else if self.registry.is_supported(&norm_rel)
+                    || self.config.is_supported_extension(&norm_rel)
+                    || self.config.is_asset_extension(&norm_rel)
+                {
+                    new_files.push(norm_rel);
+                } else if norm_rel
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("snap"))
+                {
+                    extra_framework_touched.push(norm_rel);
+                }
+            } else if existing_id.is_some() {
+                deleted_files.push(norm_rel);
+            }
         }
+
+        Ok(self.apply_incremental_changes(
+            graph,
+            stale_existing,
+            new_files,
+            deleted_files,
+            metadata_refreshed,
+            extra_framework_touched,
+            |g, path, deleted_set| g.contains_file(path) && !deleted_set.contains(path),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_incremental_changes(
+        &self,
+        graph: &mut DependencyGraph,
+        stale_existing: Vec<PathBuf>,
+        new_files: Vec<PathBuf>,
+        deleted_files: Vec<PathBuf>,
+        metadata_refreshed: bool,
+        extra_framework_touched: Vec<PathBuf>,
+        live_file_filter: impl Fn(&DependencyGraph, &Path, &HashSet<PathBuf>) -> bool,
+    ) -> IncrementalUpdate {
+        if stale_existing.is_empty() && new_files.is_empty() && deleted_files.is_empty() {
+            let mut updated_count = 0usize;
+            if !extra_framework_touched.is_empty() {
+                let empty_angular = HashMap::new();
+                updated_count = crate::frameworks::apply_framework_edges_incremental(
+                    &self.root,
+                    &self.config,
+                    graph,
+                    &self.resolver,
+                    &extra_framework_touched,
+                    &empty_angular,
+                );
+            }
+            return IncrementalUpdate {
+                updated_count,
+                deleted_dependents: HashSet::new(),
+                metadata_refreshed,
+            };
+        }
+
+        if !new_files.is_empty() || !deleted_files.is_empty() {
+            self.resolver.clear_cache();
+        }
+
+        let deleted_set: HashSet<PathBuf> = deleted_files.iter().cloned().collect();
+
+        let graph_ref: &DependencyGraph = graph;
 
         // Collect transitive dependents of deleted files BEFORE removing them from the graph.
         let mut deleted_ids: Vec<FileId> = Vec::new();
         let mut deleted_dep_seeds: Vec<FileId> = Vec::new();
         for del_path in &deleted_files {
-            if let Some(id) = graph.get_file_id_relative(&self.root, del_path) {
+            if let Some(id) = graph_ref.get_file_id_relative(&self.root, del_path) {
                 deleted_ids.push(id);
                 deleted_dep_seeds.push(id);
             }
         }
         let deleted_barrel_importers =
-            self.collect_barrel_importers_for(graph, &deleted_files, &current_set);
+            self.collect_barrel_importers_for(graph_ref, &[], &deleted_files, |imp| {
+                live_file_filter(graph_ref, imp, &deleted_set)
+            });
         for imp_path in &deleted_barrel_importers {
-            if let Some(imp_id) = graph.get_file_id_relative(&self.root, imp_path) {
+            if let Some(imp_id) = graph_ref.get_file_id_relative(&self.root, imp_path) {
                 deleted_dep_seeds.push(imp_id);
             }
         }
 
         let deleted_id_set: HashSet<FileId> = deleted_ids.iter().copied().collect();
-        let deleted_dependents: HashSet<PathBuf> = graph
+        let deleted_dependents: HashSet<PathBuf> = graph_ref
             .get_transitive_dependents(&deleted_dep_seeds)
             .into_iter()
             .filter(|id| !deleted_id_set.contains(id))
-            .filter_map(|id| graph.get_file_path(id).map(Path::to_path_buf))
+            .filter_map(|id| graph_ref.get_file_path(id).map(Path::to_path_buf))
             .collect();
 
-        // Collect all importers of stale or deleted barrel files before mutating the graph.
-        let barrel_triggers: Vec<PathBuf> = stale_existing
+        // Collect direct dependents of deleted files before removal so re-parsing records their
+        // broken imports in `graph.unresolved_imports()`.
+        let mut deleted_direct_dependents: HashSet<PathBuf> = HashSet::new();
+        for &del_id in &deleted_ids {
+            for dep_id in graph_ref.get_dependents(del_id) {
+                if deleted_id_set.contains(&dep_id) {
+                    continue;
+                }
+                if let Some(dep_path) = graph_ref.get_file_path(dep_id) {
+                    let norm_dep = DependencyGraph::normalize_rel_path(dep_path);
+                    if live_file_filter(graph_ref, &norm_dep, &deleted_set) {
+                        deleted_direct_dependents.insert(norm_dep);
+                    }
+                }
+            }
+        }
+
+        // When new/restored files appear, re-parse files with unresolved imports so broken imports
+        // automatically re-link.
+        let mut unresolved_reparse: HashSet<PathBuf> = HashSet::new();
+        if !new_files.is_empty() {
+            for (importer_path, unresolved) in graph_ref.unresolved_imports() {
+                if unresolved.is_empty() {
+                    continue;
+                }
+                let norm_imp = DependencyGraph::normalize_rel_path(importer_path);
+                if live_file_filter(graph_ref, &norm_imp, &deleted_set) {
+                    unresolved_reparse.insert(norm_imp);
+                }
+            }
+        }
+
+        // Collect all importers of affected barrel files before mutating the graph.
+        // - Structural triggers (deleted/new/re-linked files) conservatively invalidate dependent barrels.
+        // - Modified non-barrel leaf files only invalidate barrels that re-export them via wildcard/namespace
+        //   (`SymbolSet::All`, e.g. `export * from './a'`), avoiding unnecessary mass reparsing of explicit
+        //   named re-export barrels (`export { foo } from './a'`).
+        let structural_triggers: Vec<PathBuf> = deleted_files
             .iter()
-            .chain(deleted_files.iter())
+            .chain(new_files.iter())
+            .chain(unresolved_reparse.iter())
             .cloned()
             .collect();
-        let affected_barrel_importers =
-            self.collect_barrel_importers_for(graph, &barrel_triggers, &current_set);
+        let affected_barrel_importers = self.collect_barrel_importers_for(
+            graph_ref,
+            &stale_existing,
+            &structural_triggers,
+            |imp| live_file_filter(graph_ref, imp, &deleted_set),
+        );
 
         for id in deleted_ids {
             graph.remove_file(id);
@@ -305,6 +522,8 @@ impl GraphBuilder {
         let mut reparse_set: HashSet<PathBuf> = HashSet::new();
         reparse_set.extend(stale_existing);
         reparse_set.extend(new_files);
+        reparse_set.extend(deleted_direct_dependents);
+        reparse_set.extend(unresolved_reparse);
         reparse_set.extend(affected_barrel_importers);
 
         let mut files_to_reparse: Vec<PathBuf> = reparse_set.into_iter().collect();
@@ -314,6 +533,7 @@ impl GraphBuilder {
 
         let parsed_entries = self.read_and_parse_files(&files_to_reparse);
         let mut exports_map: HashMap<PathBuf, FileExports> = HashMap::new();
+        let mut angular_assets: HashMap<PathBuf, Vec<String>> = HashMap::new();
         let mut files_with_imports: Vec<(PathBuf, Vec<ImportInfo>)> =
             Vec::with_capacity(parsed_entries.len());
 
@@ -326,6 +546,9 @@ impl GraphBuilder {
             }
 
             if entry.is_supported {
+                if !entry.parsed.framework_assets.is_empty() {
+                    angular_assets.insert(entry.rel_path.clone(), entry.parsed.framework_assets);
+                }
                 exports_map.insert(entry.rel_path.clone(), entry.parsed.exports);
                 files_with_imports.push((entry.rel_path, entry.parsed.imports));
             } else {
@@ -345,52 +568,148 @@ impl GraphBuilder {
             self.apply_file_resolutions(graph, &mut analyzer, &file_rel, resolved_imports);
         }
 
-        crate::frameworks::apply_framework_edges(&self.root, &self.config, graph, &self.resolver);
+        let mut touched_paths: Vec<PathBuf> = Vec::with_capacity(
+            files_to_reparse.len() + deleted_files.len() + extra_framework_touched.len(),
+        );
+        touched_paths.extend(files_to_reparse);
+        touched_paths.extend(deleted_files);
+        touched_paths.extend(extra_framework_touched);
+
+        crate::frameworks::apply_framework_edges_incremental(
+            &self.root,
+            &self.config,
+            graph,
+            &self.resolver,
+            &touched_paths,
+            &angular_assets,
+        );
 
         graph.set_config_hash(self.config_and_tsconfig_hash());
 
-        Ok(IncrementalUpdate {
+        IncrementalUpdate {
             updated_count,
             deleted_dependents,
-        })
+            metadata_refreshed,
+        }
+    }
+
+    fn is_ignored_path(&self, norm_rel: &Path) -> bool {
+        if norm_rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(name)
+                    if matches!(
+                        name.to_str(),
+                        Some(
+                            "node_modules"
+                                | "dist"
+                                | "build"
+                                | ".git"
+                                | "coverage"
+                                | ".scopetest"
+                        )
+                    )
+            )
+        }) {
+            return true;
+        }
+        self.config.should_ignore(norm_rel)
+    }
+
+    fn is_barrel_path(&self, graph: &DependencyGraph, path: &Path) -> bool {
+        graph.barrel_importers().contains_key(path)
+            || self.registry.is_barrel_filename(path)
+            || self.config.is_barrel_filename(path)
     }
 
     fn collect_barrel_importers_for(
         &self,
         graph: &DependencyGraph,
-        triggers: &[PathBuf],
-        current_set: &HashSet<PathBuf>,
+        modified_triggers: &[PathBuf],
+        structural_triggers: &[PathBuf],
+        include_importer: impl Fn(&Path) -> bool,
     ) -> HashSet<PathBuf> {
         let mut affected_importers = HashSet::new();
         let mut queued_barrels = HashSet::new();
         let mut queue = VecDeque::new();
 
-        for path in triggers {
-            if (graph.barrel_importers().contains_key(path)
-                || self.registry.is_barrel_filename(path)
-                || self.config.is_barrel_filename(path))
-                && queued_barrels.insert(path.clone())
-            {
+        for raw_path in modified_triggers {
+            let path = DependencyGraph::normalize_rel_path(raw_path);
+            if self.is_barrel_path(graph, &path) && queued_barrels.insert(path.clone()) {
                 queue.push_back(path.clone());
+            }
+
+            // A modified non-barrel leaf file can only alter barrel export routing without editing
+            // the barrel itself when a barrel re-exports from it via wildcard/namespace (`SymbolSet::All`).
+            if let Some(trigger_id) = graph.get_file_id_relative(&self.root, &path) {
+                for (dep_id, edge) in graph.get_dependents_with_edges(trigger_id) {
+                    if !matches!(edge.symbols, SymbolSet::All) {
+                        continue;
+                    }
+                    if let Some(dep_path) = graph.get_file_path(dep_id) {
+                        let dep_path = DependencyGraph::normalize_rel_path(dep_path);
+                        if self.is_barrel_path(graph, &dep_path)
+                            && queued_barrels.insert(dep_path.clone())
+                        {
+                            queue.push_back(dep_path);
+                        }
+                    }
+                }
+            }
+        }
+
+        for raw_path in structural_triggers {
+            let path = DependencyGraph::normalize_rel_path(raw_path);
+            if self.is_barrel_path(graph, &path) && queued_barrels.insert(path.clone()) {
+                queue.push_back(path.clone());
+            }
+
+            if let Some(trigger_id) = graph.get_file_id_relative(&self.root, &path) {
+                for (dep_id, edge) in graph.get_dependents_with_edges(trigger_id) {
+                    if let EdgeKind::BarrelExpanded { via } = &edge.kind {
+                        let norm_via = DependencyGraph::normalize_rel_path(via);
+                        if queued_barrels.insert(norm_via.clone()) {
+                            queue.push_back(norm_via);
+                        }
+                    }
+                    if let Some(dep_path) = graph.get_file_path(dep_id) {
+                        let dep_path = DependencyGraph::normalize_rel_path(dep_path);
+                        if self.is_barrel_path(graph, &dep_path)
+                            && queued_barrels.insert(dep_path.clone())
+                        {
+                            queue.push_back(dep_path);
+                        }
+                    }
+                }
             }
         }
 
         while let Some(barrel_path) = queue.pop_front() {
             if let Some(importers) = graph.get_barrel_importers(&barrel_path) {
                 for imp in importers {
-                    if current_set.contains(imp) {
-                        affected_importers.insert(imp.clone());
+                    let norm_imp = DependencyGraph::normalize_rel_path(imp);
+                    if include_importer(&norm_imp) {
+                        affected_importers.insert(norm_imp.clone());
+                    }
+                    if self.is_barrel_path(graph, &norm_imp)
+                        && queued_barrels.insert(norm_imp.clone())
+                    {
+                        queue.push_back(norm_imp);
                     }
                 }
             }
 
             if let Some(barrel_id) = graph.get_file_id_relative(&self.root, &barrel_path) {
-                for dep_id in graph.get_dependents(barrel_id) {
+                for (dep_id, edge) in graph.get_dependents_with_edges(barrel_id) {
+                    if let EdgeKind::BarrelExpanded { via } = &edge.kind {
+                        let norm_via = DependencyGraph::normalize_rel_path(via);
+                        if queued_barrels.insert(norm_via.clone()) {
+                            queue.push_back(norm_via);
+                        }
+                    }
                     if let Some(dep_path) = graph.get_file_path(dep_id) {
-                        let dep_path = dep_path.to_path_buf();
-                        if (graph.barrel_importers().contains_key(&dep_path)
-                            || self.registry.is_barrel_filename(&dep_path)
-                            || self.config.is_barrel_filename(&dep_path))
+                        let dep_path = DependencyGraph::normalize_rel_path(dep_path);
+                        if self.is_barrel_path(graph, &dep_path)
                             && queued_barrels.insert(dep_path.clone())
                         {
                             queue.push_back(dep_path);
@@ -572,10 +891,6 @@ impl GraphBuilder {
 
                         for (req_name, req_type_only) in &requested {
                             if let Some(exp) = resolved_sources.get(req_name) {
-                                let leaf_symbol = exp
-                                    .original_name
-                                    .clone()
-                                    .unwrap_or_else(|| req_name.clone());
                                 let is_type = *req_type_only || exp.is_type_only;
                                 let kind = if is_type {
                                     EdgeKind::TypeOnly
@@ -584,6 +899,15 @@ impl GraphBuilder {
                                         via: target_rel.clone(),
                                     }
                                 };
+                                let symbols = if exp.is_namespace {
+                                    SymbolSet::All
+                                } else {
+                                    let leaf_symbol = exp
+                                        .original_name
+                                        .clone()
+                                        .unwrap_or_else(|| req_name.clone());
+                                    SymbolSet::Named(vec![leaf_symbol])
+                                };
 
                                 if let Some(leaf_id) =
                                     graph.get_file_id_relative(&self.root, &exp.source_path)
@@ -591,10 +915,7 @@ impl GraphBuilder {
                                     graph.add_dependency_with_data(
                                         from_id,
                                         leaf_id,
-                                        EdgeData {
-                                            kind,
-                                            symbols: SymbolSet::Named(vec![leaf_symbol]),
-                                        },
+                                        EdgeData { kind, symbols },
                                     );
                                     any_resolved = true;
                                 } else {
@@ -1103,7 +1424,7 @@ export const app = (p: Props) => [React, p, ghost];
         fs::remove_file(src.join("leaf.ts")).unwrap();
 
         let update = builder.update_incremental(&mut graph).unwrap();
-        assert_eq!(update.updated_count, 1);
+        assert_eq!(update.updated_count, 2);
         assert!(update.deleted_dependents.contains(Path::new("src/mid.ts")));
         assert!(
             update
@@ -1119,6 +1440,10 @@ export const app = (p: Props) => [React, p, ghost];
 
         assert_eq!(graph.file_count(), 3);
         assert!(!graph.contains_file(Path::new("src/leaf.ts")));
+        assert_eq!(
+            graph.get_unresolved_imports(Path::new("src/mid.ts")),
+            &["./leaf".to_string()]
+        );
 
         let mid_id = graph.get_file_id(Path::new("src/mid.ts")).unwrap();
         let spec_id = graph.get_file_id(Path::new("src/mid.spec.ts")).unwrap();
@@ -1197,6 +1522,7 @@ export const app = (p: Props) => [React, p, ghost];
                 imports,
                 exports: FileExports::default(),
                 warnings: Vec::new(),
+                framework_assets: Vec::new(),
             })
         }
 
@@ -1366,5 +1692,275 @@ export const app = (p: Props) => [React, p, ghost];
         let ts_dependents = graph.get_transitive_dependents(&[ts_helper_id]);
         assert!(ts_dependents.contains(&ts_test_id));
         assert!(!ts_dependents.contains(&py_test_id));
+    }
+
+    #[test]
+    fn test_namespace_reexport_emits_symbol_set_all() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(
+            src.join("math.ts"),
+            "export const add = (a: number, b: number) => a + b;\nexport const sub = (a: number, b: number) => a - b;\n",
+        )
+        .unwrap();
+        fs::write(src.join("index.ts"), "export * as math from './math';\n").unwrap();
+        fs::write(
+            src.join("app.spec.ts"),
+            "import { math } from './index';\nexport const res = math.add(1, 2);\n",
+        )
+        .unwrap();
+
+        let builder = GraphBuilder::new(temp.path().to_path_buf(), Config::default());
+        let graph = builder.build().unwrap();
+
+        let math_id = graph.get_file_id(Path::new("src/math.ts")).unwrap();
+        let app_id = graph.get_file_id(Path::new("src/app.spec.ts")).unwrap();
+
+        let edges = graph.get_dependencies_with_edges(app_id);
+        let math_edge = edges
+            .iter()
+            .find(|(id, _)| *id == math_id)
+            .expect("app.spec.ts should have expanded edge to src/math.ts")
+            .1;
+        assert_eq!(
+            math_edge.kind,
+            EdgeKind::BarrelExpanded {
+                via: PathBuf::from("src/index.ts")
+            }
+        );
+        assert_eq!(math_edge.symbols, SymbolSet::All);
+    }
+
+    #[test]
+    fn test_incremental_delete_and_restore_relinks_dependent() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(src.join("leaf.ts"), "export const leaf = 1;\n").unwrap();
+        fs::write(
+            src.join("consumer.spec.ts"),
+            "import { leaf } from './leaf';\nexport const v = leaf;\n",
+        )
+        .unwrap();
+
+        let builder = GraphBuilder::new(temp.path().to_path_buf(), Config::default());
+        let mut graph = builder.build().unwrap();
+
+        let consumer_id = graph
+            .get_file_id(Path::new("src/consumer.spec.ts"))
+            .unwrap();
+        let leaf_id = graph.get_file_id(Path::new("src/leaf.ts")).unwrap();
+        assert!(graph.get_dependencies(consumer_id).contains(&leaf_id));
+
+        // Delete leaf.ts -> consumer.spec.ts should be re-parsed and record `./leaf` as unresolved.
+        fs::remove_file(src.join("leaf.ts")).unwrap();
+        let delete_update = builder.update_incremental(&mut graph).unwrap();
+        assert!(
+            delete_update
+                .deleted_dependents
+                .contains(Path::new("src/consumer.spec.ts"))
+        );
+        assert_eq!(
+            graph.get_unresolved_imports(Path::new("src/consumer.spec.ts")),
+            &["./leaf".to_string()]
+        );
+        assert!(graph.get_dependencies(consumer_id).is_empty());
+
+        // Restore leaf.ts without touching consumer.spec.ts -> edge should automatically re-link.
+        fs::write(src.join("leaf.ts"), "export const leaf = 2;\n").unwrap();
+        let restore_update = builder.update_incremental(&mut graph).unwrap();
+        assert!(restore_update.updated_count >= 2);
+
+        let restored_leaf_id = graph.get_file_id(Path::new("src/leaf.ts")).unwrap();
+        assert!(
+            graph
+                .get_dependencies(consumer_id)
+                .contains(&restored_leaf_id)
+        );
+        assert!(
+            graph
+                .get_unresolved_imports(Path::new("src/consumer.spec.ts"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_incremental_move_export_behind_export_star_updates_barrel_importers() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(src.join("a.ts"), "export const movedFn = () => 'a';\n").unwrap();
+        fs::write(src.join("b.ts"), "export const otherFn = () => 'b';\n").unwrap();
+        fs::write(
+            src.join("index.ts"),
+            "export * from './a';\nexport * from './b';\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("app.spec.ts"),
+            "import { movedFn } from './index';\nexport const x = movedFn();\n",
+        )
+        .unwrap();
+        bump_mtime(&src.join("a.ts"), 1_700_000_000, 100_000_000);
+        bump_mtime(&src.join("b.ts"), 1_700_000_000, 100_000_000);
+
+        let builder = GraphBuilder::new(temp.path().to_path_buf(), Config::default());
+        let mut graph = builder.build().unwrap();
+
+        let a_id = graph.get_file_id(Path::new("src/a.ts")).unwrap();
+        let b_id = graph.get_file_id(Path::new("src/b.ts")).unwrap();
+        let app_id = graph.get_file_id(Path::new("src/app.spec.ts")).unwrap();
+
+        assert!(graph.get_dependencies(app_id).contains(&a_id));
+        assert!(!graph.get_dependencies(app_id).contains(&b_id));
+
+        // Move `movedFn` from a.ts to b.ts without editing index.ts or app.spec.ts.
+        fs::write(src.join("a.ts"), "export const remaining = 1;\n").unwrap();
+        fs::write(
+            src.join("b.ts"),
+            "export const otherFn = () => 'b';\nexport const movedFn = () => 'b';\n",
+        )
+        .unwrap();
+        bump_mtime(&src.join("a.ts"), 1_700_000_000, 300_000_000);
+        bump_mtime(&src.join("b.ts"), 1_700_000_000, 300_000_000);
+
+        let update = builder.update_incremental(&mut graph).unwrap();
+        assert!(update.updated_count >= 3);
+
+        let deps_after = graph.get_dependencies(app_id);
+        assert!(
+            deps_after.contains(&b_id),
+            "app.spec.ts should now point to src/b.ts after export moved behind export *"
+        );
+        assert!(
+            !deps_after.contains(&a_id),
+            "app.spec.ts should no longer point to src/a.ts"
+        );
+    }
+
+    #[test]
+    fn test_incremental_timestamp_only_change_sets_metadata_refreshed() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        let a_path = src.join("a.ts");
+        fs::write(&a_path, "export const a = 1;\n").unwrap();
+        bump_mtime(&a_path, 1_700_000_000, 100_000_000);
+
+        let builder = GraphBuilder::new(temp.path().to_path_buf(), Config::default());
+        let mut graph = builder.build().unwrap();
+
+        // Touch mtime without changing file contents.
+        bump_mtime(&a_path, 1_700_000_050, 250_000_000);
+
+        let first = builder.update_incremental(&mut graph).unwrap();
+        assert_eq!(first.updated_count, 0);
+        assert!(first.deleted_dependents.is_empty());
+        assert!(
+            first.metadata_refreshed,
+            "timestamp-only touch should report metadata_refreshed = true"
+        );
+
+        // Second call with no further touches should not need to refresh metadata again.
+        let second = builder.update_incremental(&mut graph).unwrap();
+        assert_eq!(second.updated_count, 0);
+        assert!(!second.metadata_refreshed);
+    }
+
+    #[test]
+    fn test_update_paths_handles_modify_create_delete_restore_and_ignores() {
+        let temp = TempDir::new().unwrap();
+        let src = temp.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        fs::write(src.join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(src.join("b.ts"), "export const b = 2;\n").unwrap();
+        fs::write(
+            src.join("app.spec.ts"),
+            "import { a } from './a';\nexport const v = a;\n",
+        )
+        .unwrap();
+        bump_mtime(&src.join("a.ts"), 1_700_000_000, 100_000_000);
+
+        let builder = GraphBuilder::new(temp.path().to_path_buf(), Config::default());
+        let mut graph = builder.build().unwrap();
+
+        let a_id = graph.get_file_id(Path::new("src/a.ts")).unwrap();
+        let b_id = graph.get_file_id(Path::new("src/b.ts")).unwrap();
+        let app_id = graph.get_file_id(Path::new("src/app.spec.ts")).unwrap();
+
+        // 1. Ignored / out-of-scope paths are skipped without errors.
+        let ignored_update = builder
+            .update_paths(
+                &mut graph,
+                &[
+                    PathBuf::from("node_modules/pkg/index.ts"),
+                    PathBuf::from("../outside.ts"),
+                    PathBuf::from("README.md"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(ignored_update.updated_count, 0);
+        assert!(!ignored_update.metadata_refreshed);
+
+        // 2. Timestamp-only touch refreshes metadata without dropping edges.
+        bump_mtime(&src.join("a.ts"), 1_700_000_020, 500_000_000);
+        let touch_update = builder
+            .update_paths(
+                &mut graph,
+                &[PathBuf::from("./src/a.ts"), PathBuf::from("src/a.ts")],
+            )
+            .unwrap();
+        assert_eq!(touch_update.updated_count, 0);
+        assert!(touch_update.metadata_refreshed);
+        assert!(graph.get_dependencies(app_id).contains(&a_id));
+
+        // 3. Edit app.spec.ts to import b instead of a.
+        fs::write(
+            src.join("app.spec.ts"),
+            "import { b } from './b';\nexport const v = b;\n",
+        )
+        .unwrap();
+        let mod_update = builder
+            .update_paths(&mut graph, &[PathBuf::from("src/app.spec.ts")])
+            .unwrap();
+        assert_eq!(mod_update.updated_count, 1);
+        assert!(graph.get_dependencies(app_id).contains(&b_id));
+        assert!(!graph.get_dependencies(app_id).contains(&a_id));
+
+        // 4. Delete b.ts -> reports app.spec.ts in deleted_dependents and records unresolved `./b`.
+        fs::remove_file(src.join("b.ts")).unwrap();
+        let del_update = builder
+            .update_paths(&mut graph, &[PathBuf::from("src/b.ts")])
+            .unwrap();
+        assert!(
+            del_update
+                .deleted_dependents
+                .contains(Path::new("src/app.spec.ts"))
+        );
+        assert!(!graph.contains_file(Path::new("src/b.ts")));
+        assert_eq!(
+            graph.get_unresolved_imports(Path::new("src/app.spec.ts")),
+            &["./b".to_string()]
+        );
+
+        // 5. Restore b.ts -> automatically re-links app.spec.ts to b.ts.
+        fs::write(src.join("b.ts"), "export const b = 3;\n").unwrap();
+        let restore_update = builder
+            .update_paths(&mut graph, &[PathBuf::from("src/b.ts")])
+            .unwrap();
+        assert!(restore_update.updated_count >= 2);
+        let new_b_id = graph.get_file_id(Path::new("src/b.ts")).unwrap();
+        assert!(graph.get_dependencies(app_id).contains(&new_b_id));
+        assert!(
+            graph
+                .get_unresolved_imports(Path::new("src/app.spec.ts"))
+                .is_empty()
+        );
     }
 }

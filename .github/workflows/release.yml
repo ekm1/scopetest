@@ -24,6 +24,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       sha: ${{ steps.version.outputs.sha }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
+      npm_tag: ${{ steps.version.outputs.npm_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,9 +37,12 @@ jobs:
       - name: Determine version
         id: version
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
+          if [ -n "$INPUT_VERSION" ]; then
+            VERSION="$INPUT_VERSION"
           else
             VERSION="${GITHUB_REF_NAME}"
           fi
@@ -47,12 +52,36 @@ jobs:
             exit 1
           fi
           TAG="v${VERSION}"
+          if [[ "$VERSION" == *-* ]]; then
+            IS_PRERELEASE="true"
+            PRERELEASE_PART="${VERSION#*-}"
+            RAW_TAG="${PRERELEASE_PART%%.*}"
+            NPM_TAG="$(printf '%s' "$RAW_TAG" | tr -cd '0-9A-Za-z-')"
+            if [ -z "$NPM_TAG" ] || [[ "$NPM_TAG" =~ ^[0-9]+$ ]] || [[ "$NPM_TAG" == -* ]]; then
+              NPM_TAG="next"
+            fi
+          else
+            IS_PRERELEASE="false"
+            NPM_TAG="latest"
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "npm_tag=${NPM_TAG}" >> "$GITHUB_OUTPUT"
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             awk -v v="$VERSION" '!done && /^version = "/ { $0 = "version = \"" v "\""; done=1 } 1' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
             jq --arg v "$VERSION" '.version = $v | .optionalDependencies |= with_entries(.value = $v)' package.json > package.json.tmp && mv package.json.tmp package.json
+            if [ -f action.yml ]; then
+              awk -v v="$VERSION" -v q="'" '
+                /^inputs:/ { in_inputs=1 }
+                in_inputs && /^[^[:space:]]/ && !/^inputs:/ { in_inputs=0; in_version=0 }
+                in_inputs && /^  version:/ { in_version=1 }
+                in_version && /^  [^[:space:]]/ && !/^  version:/ { in_version=0 }
+                in_version && /^    default:/ { $0 = "    default: " q v q; in_version=0 }
+                { print }
+              ' action.yml > action.yml.tmp && mv action.yml.tmp action.yml
+            fi
             if [ -f Cargo.lock ]; then
               cargo update -p scopetest
             fi
@@ -60,6 +89,9 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add Cargo.toml package.json
+            if [ -f action.yml ]; then
+              git add action.yml
+            fi
             if git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
               git add Cargo.lock
             fi
@@ -215,6 +247,7 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
         run: |
           node -e '
             const fs = require("fs");
@@ -222,6 +255,7 @@ jobs:
             const { execFileSync } = require("child_process");
 
             const version = process.env.RELEASE_VERSION;
+            const npmTag = process.env.NPM_TAG || "latest";
             const platforms = [
               { pkg: "linux-x64-gnu", bin: "scopetest-linux-x64-gnu", exe: "scopetest", os: ["linux"], cpu: ["x64"], libc: ["glibc"] },
               { pkg: "linux-x64-musl", bin: "scopetest-linux-x64-musl", exe: "scopetest", os: ["linux"], cpu: ["x64"], libc: ["musl"] },
@@ -233,6 +267,24 @@ jobs:
             ];
 
             for (const p of platforms) {
+              const spec = `@scopetest-cli/${p.pkg}@${version}`;
+              let alreadyPublished = false;
+              try {
+                const existing = execFileSync("npm", ["view", spec, "version"], {
+                  encoding: "utf8",
+                  stdio: ["ignore", "pipe", "ignore"],
+                }).trim();
+                if (existing === version) {
+                  alreadyPublished = true;
+                }
+              } catch {
+                // Not published yet.
+              }
+              if (alreadyPublished) {
+                console.log(`Skipping already published ${spec}`);
+                continue;
+              }
+
               const dir = path.join("/tmp/npm-packages", p.pkg);
               const binDir = path.join(dir, "bin");
               fs.mkdirSync(binDir, { recursive: true });
@@ -258,15 +310,23 @@ jobs:
               if (fs.existsSync("LICENSE")) {
                 fs.copyFileSync("LICENSE", path.join(dir, "LICENSE"));
               }
-              console.log(`Publishing @scopetest-cli/${p.pkg}@${version}...`);
-              execFileSync("npm", ["publish", "--access", "public"], { cwd: dir, stdio: "inherit" });
+              console.log(`Publishing ${spec} (tag: ${npmTag})...`);
+              execFileSync("npm", ["publish", "--access", "public", "--tag", npmTag], { cwd: dir, stdio: "inherit" });
             }
           '
 
       - name: Publish scopetest-cli to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NPM_TAG: ${{ needs.prepare.outputs.npm_tag }}
+        run: |
+          EXISTING="$(npm view "scopetest-cli@${VERSION}" version 2>/dev/null || true)"
+          if [ "$EXISTING" = "$VERSION" ]; then
+            echo "Skipping already published scopetest-cli@${VERSION}"
+          else
+            npm publish --access public --tag "$NPM_TAG"
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -274,13 +334,14 @@ jobs:
           tag_name: ${{ needs.prepare.outputs.tag }}
           files: dist-binaries/*
           generate_release_notes: true
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
 
       - name: Setup Rust (for Cargo.lock sync on tag push)
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && needs.prepare.outputs.is_prerelease != 'true'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Sync version bump to default branch (tag push)
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && needs.prepare.outputs.is_prerelease != 'true'
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -289,6 +350,16 @@ jobs:
           git checkout -B "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
           awk -v v="$VERSION" '!done && /^version = "/ { $0 = "version = \"" v "\""; done=1 } 1' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
           jq --arg v "$VERSION" '.version = $v | .optionalDependencies |= with_entries(.value = $v)' package.json > package.json.tmp && mv package.json.tmp package.json
+          if [ -f action.yml ]; then
+            awk -v v="$VERSION" -v q="'" '
+              /^inputs:/ { in_inputs=1 }
+              in_inputs && /^[^[:space:]]/ && !/^inputs:/ { in_inputs=0; in_version=0 }
+              in_inputs && /^  version:/ { in_version=1 }
+              in_version && /^  [^[:space:]]/ && !/^  version:/ { in_version=0 }
+              in_version && /^    default:/ { $0 = "    default: " q v q; in_version=0 }
+              { print }
+            ' action.yml > action.yml.tmp && mv action.yml.tmp action.yml
+          fi
           if [ -f Cargo.lock ] && git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
             cargo update -p scopetest
             git add Cargo.lock
@@ -296,6 +367,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml package.json
+          if [ -f action.yml ]; then
+            git add action.yml
+          fi
           if ! git diff --cached --quiet; then
             git commit -m "chore: bump version to ${VERSION}"
             git push origin "HEAD:${DEFAULT_BRANCH}" || echo "::warning::Could not push version bump to ${DEFAULT_BRANCH}"

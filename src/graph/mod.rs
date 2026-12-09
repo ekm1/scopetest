@@ -7,6 +7,7 @@ use std::time::SystemTime;
 use petgraph::Direction;
 use petgraph::stable_graph::{NodeIndex, StableDiGraph};
 use petgraph::visit::EdgeRef;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -316,6 +317,25 @@ impl DependencyGraph {
         }
     }
 
+    pub fn get_file_id_exact(&self, path: &Path) -> Option<FileId> {
+        if let Some(&id) = self.path_to_id.get(path) {
+            return Some(id);
+        }
+
+        let norm = Self::normalize_rel_path(path);
+        self.path_to_id.get(&norm).copied()
+    }
+
+    fn has_root_or_drive(norm: &Path) -> bool {
+        if norm.is_absolute() {
+            return true;
+        }
+        let raw = norm.to_string_lossy();
+        let bytes = raw.as_bytes();
+        bytes.starts_with(b"/")
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    }
+
     pub fn get_file_id(&self, path: &Path) -> Option<FileId> {
         if let Some(&id) = self.path_to_id.get(path) {
             return Some(id);
@@ -324,6 +344,12 @@ impl DependencyGraph {
         let norm = Self::normalize_rel_path(path);
         if let Some(&id) = self.path_to_id.get(&norm) {
             return Some(id);
+        }
+
+        // Relative queries that missed exact + normalized lookup cannot benefit from
+        // suffix matching against stored relative paths; skip canonicalize and O(V) scans.
+        if !Self::has_root_or_drive(&norm) {
+            return None;
         }
 
         let norm_canon = std::fs::canonicalize(path)
@@ -342,7 +368,7 @@ impl DependencyGraph {
         // match relative stored paths that are a component-wise suffix of `norm` (picking longest).
         let mut best_match: Option<(usize, usize, FileId)> = None;
         for (stored_path, &id) in &self.path_to_id {
-            if stored_path.is_absolute()
+            if Self::has_root_or_drive(stored_path)
                 || stored_path.as_os_str().is_empty()
                 || stored_path == Path::new(".")
             {
@@ -366,29 +392,8 @@ impl DependencyGraph {
                 }
             }
         }
-        if let Some((_, _, id)) = best_match {
-            return Some(id);
-        }
 
-        // Reverse fallback when query is relative and stored paths are absolute (only if unambiguous).
-        if !norm.is_absolute() && !norm.as_os_str().is_empty() && norm != Path::new(".") {
-            let mut unique_id: Option<FileId> = None;
-            let mut ambiguous = false;
-            for (stored_path, &id) in &self.path_to_id {
-                if stored_path.ends_with(&norm) {
-                    if unique_id.is_some() {
-                        ambiguous = true;
-                        break;
-                    }
-                    unique_id = Some(id);
-                }
-            }
-            if !ambiguous {
-                return unique_id;
-            }
-        }
-
-        None
+        best_match.map(|(_, _, id)| id)
     }
 
     pub fn get_file_id_relative(&self, root: &Path, path: &Path) -> Option<FileId> {
@@ -502,7 +507,7 @@ impl DependencyGraph {
         }
 
         while let Some(current) = stack.pop() {
-            for dependent in self.get_dependents(current) {
+            for dependent in self.graph.neighbors_directed(current, Direction::Incoming) {
                 if visited.insert(dependent) {
                     stack.push(dependent);
                 }
@@ -530,10 +535,11 @@ impl DependencyGraph {
         }
 
         while let Some((current, dist)) = queue.pop_front() {
-            for (dependent, edge) in self.get_dependents_with_edges(current) {
-                if ignore_type_only && matches!(edge.kind, EdgeKind::TypeOnly) {
+            for edge in self.graph.edges_directed(current, Direction::Incoming) {
+                if ignore_type_only && matches!(edge.weight().kind, EdgeKind::TypeOnly) {
                     continue;
                 }
+                let dependent = edge.source();
                 if let Entry::Vacant(entry) = distances.entry(dependent) {
                     let next_dist = dist + 1;
                     entry.insert(next_dist);
@@ -663,6 +669,99 @@ impl DependencyGraph {
         }
 
         stale
+    }
+
+    pub fn refresh_and_get_stale_files(&mut self, root: &Path) -> (Vec<PathBuf>, bool) {
+        struct NodeSnapshot<'a> {
+            id: FileId,
+            rel_path: &'a Path,
+            mtime_secs: u64,
+            mtime_nanos: u32,
+            size: u64,
+            content_hash: [u8; 32],
+        }
+
+        enum CheckOutcome {
+            MetadataOnly(FileId, u64, u32, u64),
+            Stale(PathBuf),
+        }
+
+        let snapshots: Vec<NodeSnapshot<'_>> = self
+            .path_to_id
+            .iter()
+            .filter_map(|(rel_path, &id)| {
+                let node = self.graph.node_weight(id)?;
+                Some(NodeSnapshot {
+                    id,
+                    rel_path: rel_path.as_path(),
+                    mtime_secs: node.mtime_secs,
+                    mtime_nanos: node.mtime_nanos,
+                    size: node.size,
+                    content_hash: node.content_hash,
+                })
+            })
+            .collect();
+
+        let outcomes: Vec<CheckOutcome> = snapshots
+            .par_iter()
+            .filter_map(|snap| {
+                let abs: Cow<'_, Path> = if snap.rel_path.is_absolute() {
+                    Cow::Borrowed(snap.rel_path)
+                } else {
+                    Cow::Owned(root.join(snap.rel_path))
+                };
+
+                let Ok(meta) = std::fs::metadata(abs.as_ref()) else {
+                    return None;
+                };
+
+                let (cur_secs, cur_nanos) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+                let cur_size = meta.len();
+
+                if (cur_secs, cur_nanos, cur_size) == (snap.mtime_secs, snap.mtime_nanos, snap.size)
+                {
+                    return None;
+                }
+
+                let Ok(bytes) = std::fs::read(abs.as_ref()) else {
+                    return None;
+                };
+                let cur_hash = *blake3::hash(&bytes).as_bytes();
+                if cur_hash == snap.content_hash {
+                    Some(CheckOutcome::MetadataOnly(
+                        snap.id, cur_secs, cur_nanos, cur_size,
+                    ))
+                } else {
+                    Some(CheckOutcome::Stale(snap.rel_path.to_path_buf()))
+                }
+            })
+            .collect();
+
+        let mut stale_paths = Vec::new();
+        let mut metadata_refreshed = false;
+
+        for outcome in outcomes {
+            match outcome {
+                CheckOutcome::MetadataOnly(id, cur_secs, cur_nanos, cur_size) => {
+                    if let Some(node) = self.graph.node_weight_mut(id) {
+                        node.mtime_secs = cur_secs;
+                        node.mtime_nanos = cur_nanos;
+                        node.size = cur_size;
+                        metadata_refreshed = true;
+                    }
+                }
+                CheckOutcome::Stale(rel_path) => {
+                    stale_paths.push(rel_path);
+                }
+            }
+        }
+
+        stale_paths.sort();
+        (stale_paths, metadata_refreshed)
     }
 
     pub fn config_hash(&self) -> [u8; 32] {
@@ -827,7 +926,7 @@ impl DependencyGraph {
         unresolved_imports.sort_by(|a, b| a.0.cmp(&b.0));
 
         SerializedGraph {
-            version: 2,
+            version: crate::cache::CACHE_VERSION,
             config_hash: self.config_hash,
             nodes,
             edges,
@@ -1079,7 +1178,7 @@ mod tests {
         graph.remove_file(n1);
 
         let serialized = graph.serialize();
-        assert_eq!(serialized.version, 2);
+        assert_eq!(serialized.version, crate::cache::CACHE_VERSION);
         assert_eq!(serialized.nodes.len(), 3);
         assert_eq!(serialized.edges.len(), 2);
 
@@ -1131,7 +1230,7 @@ mod tests {
     fn test_deserialize_rejects_out_of_bounds_edges() {
         let node = FileNode::new(PathBuf::from("src/a.ts"), false);
         let bad_from = SerializedGraph {
-            version: 2,
+            version: crate::cache::CACHE_VERSION,
             config_hash: [0; 32],
             nodes: vec![node.clone()],
             edges: vec![(1, 0, EdgeData::default())],
@@ -1150,7 +1249,7 @@ mod tests {
         );
 
         let bad_to = SerializedGraph {
-            version: 2,
+            version: crate::cache::CACHE_VERSION,
             config_hash: [0; 32],
             nodes: vec![node],
             edges: vec![(0, 5, EdgeData::default())],
@@ -1342,5 +1441,152 @@ mod tests {
             graph.get_file_id(Path::new("/unknown/root/packages/app/src/index.ts")),
             Some(pkg_id)
         );
+    }
+
+    #[test]
+    fn test_refresh_and_get_stale_files_updates_mtime_in_place() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+
+        let rel_a = PathBuf::from("src/a.ts");
+        let rel_b = PathBuf::from("src/b.ts");
+        let abs_a = root.join(&rel_a);
+        let abs_b = root.join(&rel_b);
+
+        fs::write(&abs_a, "export const a = 1;").unwrap();
+        fs::write(&abs_b, "export const b = 2;").unwrap();
+
+        let t_initial = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 100_000_000);
+        OpenOptions::new()
+            .write(true)
+            .open(&abs_a)
+            .unwrap()
+            .set_modified(t_initial)
+            .unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&abs_b)
+            .unwrap()
+            .set_modified(t_initial)
+            .unwrap();
+
+        let mut graph = DependencyGraph::new();
+        let id_a = graph.add_file_node(FileNode::from_disk(
+            root,
+            rel_a.clone(),
+            false,
+            NodeKind::Source,
+        ));
+        graph.add_file_node(FileNode::from_disk(
+            root,
+            rel_b.clone(),
+            false,
+            NodeKind::Source,
+        ));
+
+        // Clean initial state
+        let (stale, refreshed) = graph.refresh_and_get_stale_files(root);
+        assert!(stale.is_empty());
+        assert!(!refreshed);
+
+        // Touch `a.ts` without changing content -> mtime refreshed in-place, not stale
+        let t_touched = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_050, 500_000_000);
+        OpenOptions::new()
+            .write(true)
+            .open(&abs_a)
+            .unwrap()
+            .set_modified(t_touched)
+            .unwrap();
+        let disk_meta_a = fs::metadata(&abs_a).unwrap();
+        let disk_dur_a = disk_meta_a
+            .modified()
+            .unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap();
+
+        let (stale, refreshed) = graph.refresh_and_get_stale_files(root);
+        assert!(stale.is_empty());
+        assert!(refreshed);
+        let node_a = graph.get_file_node(id_a).unwrap();
+        assert_eq!(node_a.mtime_secs, disk_dur_a.as_secs());
+        assert_eq!(node_a.mtime_nanos, disk_dur_a.subsec_nanos());
+        assert_eq!(node_a.size, disk_meta_a.len());
+
+        // Immediate second call sees matching mtime -> metadata_refreshed == false
+        let (stale, refreshed) = graph.refresh_and_get_stale_files(root);
+        assert!(stale.is_empty());
+        assert!(!refreshed);
+
+        // Edit both `b.ts` and `a.ts` -> returned stale paths are sorted
+        fs::write(&abs_b, "export const b = 99;").unwrap();
+        fs::write(&abs_a, "export const a = 42;").unwrap();
+        let t_edited = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_100, 250_000_000);
+        OpenOptions::new()
+            .write(true)
+            .open(&abs_a)
+            .unwrap()
+            .set_modified(t_edited)
+            .unwrap();
+        OpenOptions::new()
+            .write(true)
+            .open(&abs_b)
+            .unwrap()
+            .set_modified(t_edited)
+            .unwrap();
+
+        let (stale, refreshed) = graph.refresh_and_get_stale_files(root);
+        assert_eq!(stale, vec![rel_a.clone(), rel_b.clone()]);
+        assert!(!refreshed);
+
+        // Deleted file is skipped rather than reported as stale
+        fs::remove_file(&abs_b).unwrap();
+        let (stale, refreshed) = graph.refresh_and_get_stale_files(root);
+        assert_eq!(stale, vec![rel_a]);
+        assert!(!refreshed);
+    }
+
+    #[test]
+    fn test_get_file_id_exact_and_relative_lookup_fast_miss() {
+        let mut graph = DependencyGraph::new();
+        let a_id = graph.add_file(PathBuf::from("src/a.ts"), false);
+        let pkg_id = graph.add_file(PathBuf::from("packages/app/src/index.ts"), false);
+        let abs_id = graph.add_file(PathBuf::from("/abs/only/file.ts"), false);
+
+        // Exact and normalized O(1) hits
+        assert_eq!(graph.get_file_id_exact(Path::new("src/a.ts")), Some(a_id));
+        assert_eq!(
+            graph.get_file_id_exact(Path::new("./src/utils/../a.ts")),
+            Some(a_id)
+        );
+        assert_eq!(graph.get_file_id_exact(Path::new("src\\a.ts")), Some(a_id));
+
+        // Exact lookup performs no suffix scan for absolute paths
+        assert_eq!(
+            graph.get_file_id_exact(Path::new("/unknown/root/packages/app/src/index.ts")),
+            None
+        );
+        // Full get_file_id still performs suffix scan for absolute paths
+        assert_eq!(
+            graph.get_file_id(Path::new("/unknown/root/packages/app/src/index.ts")),
+            Some(pkg_id)
+        );
+
+        // Relative misses skip O(V) suffix scans in both get_file_id_exact and get_file_id
+        assert_eq!(graph.get_file_id_exact(Path::new("docs/page_0.md")), None);
+        assert_eq!(graph.get_file_id(Path::new("docs/page_0.md")), None);
+        assert_eq!(graph.get_file_id(Path::new("file.ts")), None);
+        assert_eq!(
+            graph.get_file_id_exact(Path::new("/abs/only/file.ts")),
+            Some(abs_id)
+        );
+    }
+
+    #[test]
+    fn test_serialize_uses_cache_version_3() {
+        assert_eq!(crate::cache::CACHE_VERSION, 3);
+        let graph = DependencyGraph::new();
+        assert_eq!(graph.serialize().version, 3);
     }
 }

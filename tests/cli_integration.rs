@@ -923,9 +923,11 @@ fn test_cli_json_threshold_config_preserve_and_ignore_type_imports() {
     );
 
     write_file(root_c, ".scopetestrc.json", r#"{"expandBarrels": true}"#);
+    // Use `--files` so editing `.scopetestrc.json` (which is a global dependency in git diffs)
+    // does not trigger global invalidation while we specifically test `expandBarrels: true`.
     let out_cfg_true = scopetest_cmd()
         .current_dir(root_c)
-        .args(["affected", "--no-cache"])
+        .args(["affected", "--no-cache", "--files", "src/barrel/a.ts"])
         .output()
         .unwrap();
     assert!(out_cfg_true.status.success());
@@ -935,7 +937,13 @@ fn test_cli_json_threshold_config_preserve_and_ignore_type_imports() {
 
     let out_flag_override = scopetest_cmd()
         .current_dir(root_c)
-        .args(["affected", "--no-cache", "--no-barrel-expand"])
+        .args([
+            "affected",
+            "--no-cache",
+            "--no-barrel-expand",
+            "--files",
+            "src/barrel/a.ts",
+        ])
         .output()
         .unwrap();
     assert!(out_flag_override.status.success());

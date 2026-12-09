@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use ignore::WalkBuilder;
 use oxc_resolver::{
     ResolveOptions, Resolver, TsConfig, TsconfigDiscovery, TsconfigOptions, TsconfigReferences,
 };
@@ -14,6 +16,24 @@ const DEFAULT_ASSET_EXTENSIONS: &[&str] = &[
     ".json", ".css", ".scss", ".sass", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp",
     ".avif", ".ico", ".woff", ".woff2", ".ttf", ".eot", ".wasm", ".node", ".graphql", ".gql",
     ".yaml", ".yml", ".txt", ".md",
+];
+
+const IGNORED_WALK_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    ".hg",
+    ".svn",
+    "dist",
+    "build",
+    "out",
+    "coverage",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".cache",
+    ".scopetest",
+    "target",
 ];
 
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
@@ -79,6 +99,7 @@ pub struct PathResolver {
     workspace_packages_rel: HashMap<String, PathBuf>,
     workspace_packages_abs: HashMap<String, PathBuf>,
     discovered_tsconfigs: Vec<PathBuf>,
+    extra_config_files: Vec<PathBuf>,
     tsconfig_alias_patterns: Vec<AliasPattern>,
     manual_tsconfig: Option<PathBuf>,
 }
@@ -128,10 +149,18 @@ impl PathResolver {
 
         let (workspace_packages_rel, workspace_packages_abs) =
             discover_workspace_packages(&canonical_root);
-        let discovered_tsconfigs = discover_tsconfigs(&canonical_root);
+        let discovered = discover_config_files(&canonical_root);
+        let discovered_tsconfigs = discovered.tsconfigs;
 
         let mut tsconfig_alias_patterns = Vec::new();
         let mut seen_tsconfigs = HashSet::new();
+        let mut extra_configs_set: BTreeSet<PathBuf> =
+            discovered.package_jsons.into_iter().collect();
+        let pnpm_workspace = canonical_root.join("pnpm-workspace.yaml");
+        if pnpm_workspace.is_file() {
+            extra_configs_set.insert(pnpm_workspace);
+        }
+
         for tsconfig_path in &discovered_tsconfigs {
             if let Ok(ts) = resolver.resolve_tsconfig(tsconfig_path) {
                 collect_alias_patterns_from_tsconfig(
@@ -139,8 +168,11 @@ impl PathResolver {
                     &mut seen_tsconfigs,
                     &mut tsconfig_alias_patterns,
                 );
+                collect_oxc_extended_configs(&ts, &mut extra_configs_set);
             }
+            collect_jsonc_extends_chain(tsconfig_path, &mut extra_configs_set);
         }
+        let extra_config_files: Vec<PathBuf> = extra_configs_set.into_iter().collect();
 
         Self {
             raw_root: abs_raw,
@@ -151,6 +183,7 @@ impl PathResolver {
             workspace_packages_rel,
             workspace_packages_abs,
             discovered_tsconfigs,
+            extra_config_files,
             tsconfig_alias_patterns,
             manual_tsconfig: None,
         }
@@ -181,7 +214,12 @@ impl PathResolver {
             self.discovered_tsconfigs.push(loaded_path.clone());
             self.discovered_tsconfigs.sort();
         }
-        self.manual_tsconfig = Some(loaded_path);
+        self.manual_tsconfig = Some(loaded_path.clone());
+
+        let mut extra_set: BTreeSet<PathBuf> = self.extra_config_files.iter().cloned().collect();
+        collect_oxc_extended_configs(&loaded, &mut extra_set);
+        collect_jsonc_extends_chain(&loaded_path, &mut extra_set);
+        self.extra_config_files = extra_set.into_iter().collect();
 
         let mut patterns = Vec::new();
         let mut seen = HashSet::new();
@@ -225,6 +263,15 @@ impl PathResolver {
         self.discovered_tsconfigs.clone()
     }
 
+    pub fn extra_config_files(&self) -> &[PathBuf] {
+        &self.extra_config_files
+    }
+
+    pub fn clear_cache(&self) {
+        self.resolver.clear_cache();
+        self.workspace_resolver.clear_cache();
+    }
+
     pub fn tsconfig_fingerprint(&self) -> [u8; 32] {
         let mut files: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -243,7 +290,8 @@ impl PathResolver {
             }
         }
 
-        // Also include all discovered tsconfigs, manual override, and workspace package.json files
+        // Also include all discovered tsconfigs, manual override, extra config files
+        // (nested package.json files and extended ancestor configs), and workspace package.json files
         for path in &self.discovered_tsconfigs {
             if path.is_file() {
                 files.insert(path.clone());
@@ -253,6 +301,11 @@ impl PathResolver {
             && manual.is_file()
         {
             files.insert(manual.clone());
+        }
+        for path in &self.extra_config_files {
+            if path.is_file() {
+                files.insert(path.clone());
+            }
         }
         for pkg_dir in self.workspace_packages_abs.values() {
             let pkg_json = pkg_dir.join("package.json");
@@ -635,8 +688,8 @@ fn build_oxc_resolver(
                 vec![
                     ".ts".to_string(),
                     ".tsx".to_string(),
-                    ".d.ts".to_string(),
                     ".js".to_string(),
+                    ".d.ts".to_string(),
                 ],
             ),
             (
@@ -1052,9 +1105,13 @@ fn discover_workspace_packages(
         rel_map: &mut rel_map,
         abs_map: &mut abs_map,
     };
-    walk_workspace_dirs(&mut ctx, canonical_root, 0);
+    walk_workspace_dirs(&mut ctx, canonical_root, 0, false);
 
     (rel_map, abs_map)
+}
+
+fn is_ignored_walk_dir(name: &str) -> bool {
+    IGNORED_WALK_DIRS.contains(&name)
 }
 
 fn normalize_workspace_glob(raw: &str) -> String {
@@ -1077,7 +1134,12 @@ struct WorkspaceWalkCtx<'a> {
     abs_map: &'a mut HashMap<String, PathBuf>,
 }
 
-fn walk_workspace_dirs(ctx: &mut WorkspaceWalkCtx<'_>, current_dir: &Path, depth: usize) {
+fn walk_workspace_dirs(
+    ctx: &mut WorkspaceWalkCtx<'_>,
+    current_dir: &Path,
+    depth: usize,
+    inside_symlink: bool,
+) {
     if ctx.max_depth.is_some_and(|max| depth >= max) {
         return;
     }
@@ -1092,23 +1154,28 @@ fn walk_workspace_dirs(ctx: &mut WorkspaceWalkCtx<'_>, current_dir: &Path, depth
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name == "node_modules" || name == ".git" || name == ".hg" || name == ".svn" {
+        if is_ignored_walk_dir(name) {
             continue;
         }
 
-        let is_dir = match entry.file_type() {
-            Ok(ft) if ft.is_dir() => true,
-            Ok(ft) if ft.is_symlink() => path.is_dir(),
-            _ => false,
+        let (is_dir, is_symlink) = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => (true, false),
+            Ok(ft) if ft.is_symlink() => (path.is_dir(), true),
+            _ => (false, false),
         };
         if is_dir {
-            subdirs.push(path);
+            subdirs.push((path, is_symlink));
         }
     }
-    subdirs.sort();
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for dir_path in subdirs {
-        let canonical_dir = std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
+    for (dir_path, is_symlink) in subdirs {
+        let next_inside_symlink = inside_symlink || is_symlink;
+        let canonical_dir = if next_inside_symlink {
+            std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone())
+        } else {
+            dir_path.clone()
+        };
         if !ctx.ancestors.insert(canonical_dir.clone()) {
             continue;
         }
@@ -1140,7 +1207,7 @@ fn walk_workspace_dirs(ctx: &mut WorkspaceWalkCtx<'_>, current_dir: &Path, depth
             }
         }
 
-        walk_workspace_dirs(ctx, &dir_path, depth + 1);
+        walk_workspace_dirs(ctx, &dir_path, depth + 1, next_inside_symlink);
         ctx.ancestors.remove(&canonical_dir);
     }
 }
@@ -1151,50 +1218,331 @@ fn is_tsconfig_filename(name: &str) -> bool {
         || (name.starts_with("jsconfig.") && name.ends_with(".json"))
 }
 
-fn discover_tsconfigs(canonical_root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut visited_dirs = HashSet::new();
-    visited_dirs.insert(canonical_root.to_path_buf());
-    walk_tsconfigs(canonical_root, &mut visited_dirs, &mut found);
-    found.sort();
-    found.dedup();
-    found
+struct DiscoveredConfigs {
+    tsconfigs: Vec<PathBuf>,
+    package_jsons: Vec<PathBuf>,
 }
 
-fn walk_tsconfigs(dir: &Path, visited_dirs: &mut HashSet<PathBuf>, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn discover_config_files(canonical_root: &Path) -> DiscoveredConfigs {
+    let mut tsconfigs = Vec::new();
+    let mut package_jsons = Vec::new();
+
+    let walker = WalkBuilder::new(canonical_root)
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let is_dir = entry
+                .file_type()
+                .is_some_and(|ft| ft.is_dir() || (ft.is_symlink() && entry.path().is_dir()));
+            if is_dir
+                && let Some(name) = entry.file_name().to_str()
+                && is_ignored_walk_dir(name)
+            {
+                return false;
+            }
+            true
+        })
+        .build();
+
+    for entry in walker.flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        let is_file = entry
+            .file_type()
+            .is_some_and(|ft| ft.is_file() || (ft.is_symlink() && entry.path().is_file()));
+        if !is_file {
+            continue;
+        }
+        let kind = match entry.file_name().to_str() {
+            Some(name) if is_tsconfig_filename(name) => Some(true),
+            Some("package.json") => Some(false),
+            _ => None,
+        };
+        match kind {
+            Some(true) => tsconfigs.push(entry.into_path()),
+            Some(false) => package_jsons.push(entry.into_path()),
+            None => {}
+        }
+    }
+
+    tsconfigs.sort();
+    tsconfigs.dedup();
+    package_jsons.sort();
+    package_jsons.dedup();
+
+    DiscoveredConfigs {
+        tsconfigs,
+        package_jsons,
+    }
+}
+
+fn collect_oxc_extended_configs(tsconfig: &TsConfig, out: &mut BTreeSet<PathBuf>) {
+    let mut seen = HashSet::new();
+    collect_oxc_extended_configs_inner(tsconfig, &mut seen, out);
+}
+
+fn collect_oxc_extended_configs_inner(
+    tsconfig: &TsConfig,
+    seen: &mut HashSet<PathBuf>,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    if !seen.insert(tsconfig.path().to_path_buf()) {
+        return;
+    }
+    for ext_path in tsconfig.extended_paths() {
+        if ext_path.is_file() {
+            out.insert(canonicalize_with_existing_ancestor(ext_path));
+        }
+    }
+    for reference in &tsconfig.references_resolved {
+        let ref_path = reference.path();
+        if ref_path.is_file() {
+            out.insert(canonicalize_with_existing_ancestor(ref_path));
+        }
+        collect_oxc_extended_configs_inner(reference, seen, out);
+    }
+}
+
+fn collect_jsonc_extends_chain(start_path: &Path, out: &mut BTreeSet<PathBuf>) {
+    let mut visited = HashSet::new();
+    let start_canon = canonicalize_with_existing_ancestor(start_path);
+    visited.insert(start_canon.clone());
+    collect_jsonc_extends_recursive(&start_canon, &mut visited, out);
+}
+
+fn collect_jsonc_extends_recursive(
+    config_path: &Path,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut BTreeSet<PathBuf>,
+) {
+    let Ok(content) = std::fs::read_to_string(config_path) else {
+        return;
+    };
+    let Some(json) = parse_jsonc_value(&content) else {
+        return;
+    };
+    let Some(extends_val) = json.get("extends") else {
         return;
     };
 
-    let mut subdirs = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    let mut specifiers = Vec::new();
+    match extends_val {
+        JsonValue::String(s) => specifiers.push(s.as_str()),
+        JsonValue::Array(arr) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    specifiers.push(s);
+                }
+            }
+        }
+        _ => return,
+    }
+
+    let Some(config_dir) = config_path.parent() else {
+        return;
+    };
+
+    for raw_specifier in specifiers {
+        let specifier = raw_specifier.trim();
+        if specifier.is_empty() {
             continue;
-        };
-        if name == "node_modules" || name == ".git" || name == ".hg" || name == ".svn" {
+        }
+        if let Some(resolved) = resolve_tsconfig_extends_path(config_dir, specifier) {
+            let canon = canonicalize_with_existing_ancestor(&resolved);
+            if visited.insert(canon.clone()) {
+                out.insert(canon.clone());
+                collect_jsonc_extends_recursive(&canon, visited, out);
+            }
+        }
+    }
+}
+
+fn resolve_tsconfig_extends_path(config_dir: &Path, specifier: &str) -> Option<PathBuf> {
+    if Path::new(specifier).is_absolute() {
+        return resolve_tsconfig_file_candidate(Path::new(specifier));
+    }
+
+    if specifier == "."
+        || specifier == ".."
+        || specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with(".\\")
+        || specifier.starts_with("..\\")
+    {
+        let candidate = normalize_path(&config_dir.join(specifier));
+        return resolve_tsconfig_file_candidate(&candidate);
+    }
+
+    if specifier.starts_with('#') {
+        return None;
+    }
+
+    // Bare or scoped package specifier resolved through ancestor node_modules directories.
+    let (pkg_name, subpath) = parse_package_specifier(specifier);
+    if pkg_name.is_empty() {
+        return None;
+    }
+
+    for ancestor in config_dir.ancestors() {
+        let pkg_dir = ancestor.join("node_modules").join(pkg_name);
+        if !pkg_dir.is_dir() {
             continue;
         }
 
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_dir() || (ft.is_symlink() && path.is_dir()) {
-            subdirs.push(path);
-        } else if (ft.is_file() || (ft.is_symlink() && path.is_file()))
-            && is_tsconfig_filename(name)
-        {
-            found.push(path);
+        if !subpath.is_empty() {
+            let candidate = normalize_path(&pkg_dir.join(subpath));
+            if let Some(found) = resolve_tsconfig_file_candidate(&candidate) {
+                return Some(found);
+            }
+        } else {
+            if let Some(pkg_json) = read_json_value(&pkg_dir.join("package.json")) {
+                for field in ["tsconfig", "main"] {
+                    if let Some(target) = pkg_json.get(field).and_then(|v| v.as_str()) {
+                        let candidate = normalize_path(&pkg_dir.join(target));
+                        if let Some(found) = resolve_tsconfig_file_candidate(&candidate) {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            let default_ts = pkg_dir.join("tsconfig.json");
+            if default_ts.is_file() {
+                return Some(default_ts);
+            }
         }
     }
 
-    subdirs.sort();
-    for subdir in subdirs {
-        let canonical = std::fs::canonicalize(&subdir).unwrap_or_else(|_| subdir.clone());
-        if visited_dirs.insert(canonical) {
-            walk_tsconfigs(&subdir, visited_dirs, found);
+    None
+}
+
+fn resolve_tsconfig_file_candidate(candidate: &Path) -> Option<PathBuf> {
+    if candidate.is_file() {
+        return Some(candidate.to_path_buf());
+    }
+    if !candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".json"))
+    {
+        let mut with_json = OsString::from(candidate.as_os_str());
+        with_json.push(".json");
+        let json_path = PathBuf::from(with_json);
+        if json_path.is_file() {
+            return Some(json_path);
         }
     }
+    if candidate.is_dir() {
+        let nested = candidate.join("tsconfig.json");
+        if nested.is_file() {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn parse_jsonc_value(input: &str) -> Option<JsonValue> {
+    let stripped = strip_jsonc_comments_and_trailing_commas(input);
+    serde_json::from_str(&stripped).ok()
+}
+
+fn strip_jsonc_comments_and_trailing_commas(input: &str) -> String {
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let bytes = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            no_comments.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_string = true;
+            no_comments.push(b);
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = if i + 1 < bytes.len() {
+                i + 2
+            } else {
+                bytes.len()
+            };
+            no_comments.push(b' ');
+        } else {
+            no_comments.push(b);
+            i += 1;
+        }
+    }
+
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_string = false;
+    escaped = false;
+
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if in_string {
+            out.push(b);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            j += 1;
+            continue;
+        }
+
+        if b == b'"' {
+            in_string = true;
+            out.push(b);
+            j += 1;
+        } else if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < no_comments.len() && (no_comments[k] == b'}' || no_comments[k] == b']') {
+                j += 1;
+            } else {
+                out.push(b);
+                j += 1;
+            }
+        } else {
+            out.push(b);
+            j += 1;
+        }
+    }
+
+    String::from_utf8(out).unwrap_or_default()
 }
 
 fn collect_alias_patterns_from_tsconfig(
@@ -1932,6 +2280,226 @@ mod tests {
         assert_eq!(
             resolver.resolve_outcome(&root.join("src").join("entry.ts"), "@acme/core"),
             ResolveOutcome::Internal(PathBuf::from("packages/core/src/index.ts"))
+        );
+    }
+
+    #[test]
+    fn test_js_extension_alias_prefers_runtime_js_over_dts() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let src = root.join("src");
+        let lib = src.join("lib");
+        fs::create_dir_all(&lib).unwrap();
+
+        fs::write(lib.join("j.js"), "export const j = 1;").unwrap();
+        fs::write(lib.join("j.d.ts"), "export declare const j: number;").unwrap();
+        fs::write(src.join("app.ts"), "").unwrap();
+
+        let resolver = PathResolver::new(root.to_path_buf());
+        assert_eq!(
+            resolver.resolve_outcome(&src.join("app.ts"), "./lib/j.js"),
+            ResolveOutcome::Internal(PathBuf::from("src/lib/j.js"))
+        );
+    }
+
+    #[test]
+    fn test_gitignored_and_build_output_tsconfigs_ignored() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        // Create .git so ignore::WalkBuilder activates .gitignore rules
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".gitignore"), "dist/\n.next/\ncustom_ignored/\n").unwrap();
+        fs::write(root.join("tsconfig.json"), r#"{"compilerOptions": {}}"#).unwrap();
+
+        let resolver_before = PathResolver::new(root.to_path_buf());
+        let fp_before = resolver_before.tsconfig_fingerprint();
+        assert_eq!(resolver_before.discovered_tsconfigs().len(), 1);
+
+        // Add ignored/build-output tsconfigs and package.json files
+        fs::create_dir_all(root.join("dist")).unwrap();
+        fs::create_dir_all(root.join(".next")).unwrap();
+        fs::create_dir_all(root.join("custom_ignored")).unwrap();
+        fs::write(
+            root.join("dist").join("tsconfig.json"),
+            r#"{"compilerOptions": {"strict": true}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join(".next").join("tsconfig.json"),
+            r#"{"compilerOptions": {"strict": true}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("custom_ignored").join("tsconfig.json"),
+            r#"{"compilerOptions": {"strict": true}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("dist").join("package.json"),
+            r#"{"name": "dist-pkg"}"#,
+        )
+        .unwrap();
+
+        let resolver_after = PathResolver::new(root.to_path_buf());
+        let discovered = resolver_after.discovered_tsconfigs();
+        assert_eq!(discovered.len(), 1);
+        assert!(discovered.iter().all(|p| {
+            let s = p.to_string_lossy();
+            !s.contains("dist") && !s.contains(".next") && !s.contains("custom_ignored")
+        }));
+        assert_eq!(resolver_after.tsconfig_fingerprint(), fp_before);
+    }
+
+    #[test]
+    fn test_nested_non_workspace_package_json_changes_fingerprint() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let sub = root.join("src").join("sub");
+        fs::create_dir_all(&sub).unwrap();
+
+        fs::write(root.join("package.json"), r#"{"name": "app"}"#).unwrap();
+        fs::write(
+            sub.join("package.json"),
+            r##"{"imports": {"#helper": "./helper.ts"}}"##,
+        )
+        .unwrap();
+
+        let resolver1 = PathResolver::new(root.to_path_buf());
+        let fp1 = resolver1.tsconfig_fingerprint();
+        assert!(
+            resolver1
+                .extra_config_files()
+                .iter()
+                .any(|p| p.ends_with(Path::new("src/sub/package.json")))
+        );
+
+        fs::write(
+            sub.join("package.json"),
+            r##"{"imports": {"#helper": "./other.ts"}}"##,
+        )
+        .unwrap();
+
+        assert_ne!(resolver1.tsconfig_fingerprint(), fp1);
+        let resolver2 = PathResolver::new(root.to_path_buf());
+        assert_ne!(resolver2.tsconfig_fingerprint(), fp1);
+    }
+
+    #[test]
+    fn test_tsconfig_extends_changes_fingerprint() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let config_dir = root.join("config");
+        let nm_tsconfig = root.join("node_modules").join("@tsconfig").join("node20");
+        let cyc_dir = root.join("packages").join("cyc");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&nm_tsconfig).unwrap();
+        fs::create_dir_all(&cyc_dir).unwrap();
+
+        fs::write(
+            config_dir.join("base-ts.json"),
+            r#"{
+                // Base config with comments and trailing comma
+                "compilerOptions": {
+                    "baseUrl": ".",
+                    /* paths comment */
+                    "paths": { "@app/*": ["src/*",], },
+                },
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            nm_tsconfig.join("tsconfig.json"),
+            r#"{"compilerOptions": {"target": "es2022"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{
+                // Root tsconfig extending relative JSONC config
+                "extends": "./config/base-ts.json",
+                "compilerOptions": { "strict": true, },
+            }"#,
+        )
+        .unwrap();
+        // Array extends + node_modules package + circular extends cycle guard
+        fs::write(
+            cyc_dir.join("tsconfig.json"),
+            r#"{
+                "extends": ["@tsconfig/node20/tsconfig.json", "./tsconfig.other.json",],
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            cyc_dir.join("tsconfig.other.json"),
+            r#"{"extends": "./tsconfig.json"}"#,
+        )
+        .unwrap();
+
+        let resolver1 = PathResolver::new(root.to_path_buf());
+        let fp1 = resolver1.tsconfig_fingerprint();
+        assert!(
+            resolver1
+                .extra_config_files()
+                .iter()
+                .any(|p| p.ends_with(Path::new("config/base-ts.json")))
+        );
+        assert!(
+            resolver1
+                .extra_config_files()
+                .iter()
+                .any(|p| p.ends_with(Path::new("node_modules/@tsconfig/node20/tsconfig.json")))
+        );
+
+        // Editing the extended relative base config changes the fingerprint
+        fs::write(
+            config_dir.join("base-ts.json"),
+            r#"{
+                "compilerOptions": {
+                    "baseUrl": "src",
+                    "paths": { "@app/*": ["lib/*"] }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_ne!(resolver1.tsconfig_fingerprint(), fp1);
+        let resolver2 = PathResolver::new(root.to_path_buf());
+        let fp2 = resolver2.tsconfig_fingerprint();
+        assert_ne!(fp2, fp1);
+
+        // Editing the extended node_modules package tsconfig also changes the fingerprint
+        fs::write(
+            nm_tsconfig.join("tsconfig.json"),
+            r#"{"compilerOptions": {"target": "es2024"}}"#,
+        )
+        .unwrap();
+        assert_ne!(resolver2.tsconfig_fingerprint(), fp2);
+    }
+
+    #[test]
+    fn test_clear_cache_invalidates_negative_resolution() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("app.ts"), "").unwrap();
+
+        let resolver = PathResolver::new(root.to_path_buf());
+        let from = src.join("app.ts");
+
+        // Initially missing -> cached as Unresolved
+        assert_eq!(
+            resolver.resolve_outcome(&from, "./missing"),
+            ResolveOutcome::Unresolved("./missing".to_string())
+        );
+
+        // Create the previously missing file on disk and clear caches
+        fs::write(src.join("missing.ts"), "export const created = true;").unwrap();
+        resolver.clear_cache();
+
+        assert_eq!(
+            resolver.resolve_outcome(&from, "./missing"),
+            ResolveOutcome::Internal(PathBuf::from("src/missing.ts"))
         );
     }
 }

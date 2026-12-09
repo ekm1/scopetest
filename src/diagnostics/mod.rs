@@ -484,6 +484,127 @@ pub fn parse_baseline_tests(root: &Path, content: &str) -> Vec<PathBuf> {
     result
 }
 
+/// Strictly parses a baseline test list from JSON or line-oriented plain text.
+///
+/// - Empty or whitespace-only input returns `Ok(Vec::new())`.
+/// - Input starting with `{` or `[` must be valid JSON matching one of:
+///   - an array of test path strings (`["src/a.spec.ts"]`),
+///   - an object with a `"tests"` array of strings, or
+///   - Jest JSON output with a `"testResults"` array of objects containing `"name"`.
+/// - Plain-text input is parsed line-by-line (preserving spaces in file paths), skipping blank
+///   lines, `#` comments, and common npm/yarn/pnpm script banner lines.
+pub fn parse_baseline_tests_strict(root: &Path, content: &str) -> Result<Vec<PathBuf>, String> {
+    let trimmed = content.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut raw_entries: Vec<String> = Vec::new();
+
+    if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        let value: serde_json::Value =
+            serde_json::from_str(trimmed).map_err(|err| format!("Invalid baseline JSON: {err}"))?;
+
+        match value {
+            serde_json::Value::Array(arr) => {
+                for (idx, item) in arr.iter().enumerate() {
+                    let Some(s) = item.as_str() else {
+                        return Err(format!(
+                            "Invalid baseline JSON array: expected string at index {idx}"
+                        ));
+                    };
+                    raw_entries.push(s.to_string());
+                }
+            }
+            serde_json::Value::Object(obj) => {
+                if let Some(tests_val) = obj.get("tests") {
+                    let Some(tests) = tests_val.as_array() else {
+                        return Err(
+                            "Invalid baseline JSON: expected 'tests' to be an array of strings"
+                                .to_string(),
+                        );
+                    };
+                    for (idx, item) in tests.iter().enumerate() {
+                        let Some(s) = item.as_str() else {
+                            return Err(format!(
+                                "Invalid baseline JSON: expected string in 'tests' at index {idx}"
+                            ));
+                        };
+                        raw_entries.push(s.to_string());
+                    }
+                } else if let Some(results_val) = obj.get("testResults") {
+                    let Some(results) = results_val.as_array() else {
+                        return Err(
+                            "Invalid baseline JSON: expected 'testResults' to be an array of objects"
+                                .to_string(),
+                        );
+                    };
+                    for (idx, item) in results.iter().enumerate() {
+                        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                            return Err(format!(
+                                "Invalid baseline JSON: expected object with string 'name' in 'testResults' at index {idx}"
+                            ));
+                        };
+                        raw_entries.push(name.to_string());
+                    }
+                } else {
+                    return Err(
+                        "Unrecognized baseline JSON format: expected an array of test paths, an object with 'tests', or Jest output with 'testResults'"
+                            .to_string(),
+                    );
+                }
+            }
+            _ => {
+                return Err(
+                    "Unrecognized baseline JSON format: expected an array of test paths, an object with 'tests', or Jest output with 'testResults'"
+                        .to_string(),
+                );
+            }
+        }
+    } else {
+        for line in trimmed.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || is_runner_banner_line(line) {
+                continue;
+            }
+            let whole_rel = normalize_path_relative_to_root(root, Path::new(line));
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() > 1
+                && !root.join(&whole_rel).exists()
+                && tokens
+                    .iter()
+                    .all(|tok| !tok.starts_with('#') && Path::new(tok).extension().is_some())
+            {
+                for tok in tokens {
+                    raw_entries.push(tok.to_string());
+                }
+            } else {
+                raw_entries.push(line.to_string());
+            }
+        }
+    }
+
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in raw_entries {
+        let normalized = normalize_path_relative_to_root(root, Path::new(&entry));
+        if !normalized.as_os_str().is_empty() && seen.insert(normalized.clone()) {
+            result.push(normalized);
+        }
+    }
+    Ok(result)
+}
+
+fn is_runner_banner_line(line: &str) -> bool {
+    line == ">"
+        || line.starts_with("> ")
+        || line.starts_with("npm WARN")
+        || line.starts_with("npm warn")
+        || line.starts_with("npm notice")
+        || line.starts_with("yarn run v")
+        || line.starts_with("Done in ")
+}
+
 pub fn verify_against_baseline(
     root: &Path,
     predicted: &[PathBuf],
@@ -1347,6 +1468,79 @@ mod tests {
                 PathBuf::from("src/second.test.ts"),
                 PathBuf::from("src/third.spec.ts"),
             ]
+        );
+    }
+
+    #[test]
+    fn test_parse_baseline_tests_strict_json_validation_banners_and_spaces() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+
+        // Empty input succeeds with empty list
+        assert!(
+            parse_baseline_tests_strict(root, "   \n  ")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_baseline_tests_strict(root, "[]").unwrap().is_empty());
+        assert!(
+            parse_baseline_tests_strict(root, r#"{"tests": []}"#)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Unrecognized JSON object keys must error
+        let empty_obj_err = parse_baseline_tests_strict(root, "{}").unwrap_err();
+        assert!(empty_obj_err.contains("Unrecognized baseline JSON format"));
+
+        let wrong_key_err =
+            parse_baseline_tests_strict(root, r#"{"files": ["src/a.spec.ts"]}"#).unwrap_err();
+        assert!(wrong_key_err.contains("Unrecognized baseline JSON format"));
+
+        // Invalid JSON or non-string array entries must error
+        assert!(parse_baseline_tests_strict(root, r#"{"tests": ["#).is_err());
+        assert!(parse_baseline_tests_strict(root, r#"[123]"#).is_err());
+        assert!(parse_baseline_tests_strict(root, r#"{"tests": [true]}"#).is_err());
+        assert!(parse_baseline_tests_strict(root, r#"{"testResults": [{}]}"#).is_err());
+
+        // Valid JSON formats parse and normalize properly
+        assert_eq!(
+            parse_baseline_tests_strict(root, r#"["./src/a.spec.ts", "src/a.spec.ts"]"#).unwrap(),
+            vec![PathBuf::from("src/a.spec.ts")]
+        );
+        assert_eq!(
+            parse_baseline_tests_strict(root, r#"{"tests": ["src/b.spec.ts"]}"#).unwrap(),
+            vec![PathBuf::from("src/b.spec.ts")]
+        );
+        assert_eq!(
+            parse_baseline_tests_strict(
+                root,
+                r#"{"testResults": [{"name": "src/c.spec.ts", "status": "passed"}]}"#
+            )
+            .unwrap(),
+            vec![PathBuf::from("src/c.spec.ts")]
+        );
+
+        // npm/yarn/pnpm banner lines are stripped cleanly
+        let npm_output = "> pkg@1.0.0 test\n> jest --listTests\nsrc/a.spec.ts\n";
+        assert_eq!(
+            parse_baseline_tests_strict(root, npm_output).unwrap(),
+            vec![PathBuf::from("src/a.spec.ts")]
+        );
+
+        let mixed_banners = "\
+            # comment line\n\
+            npm WARN deprecated foo@1.0.0\n\
+            npm notice New minor version available\n\
+            yarn run v1.22.19\n\
+            > jest --listTests\n\
+            \n\
+            src/my dir/a.spec.ts\n\
+            Done in 0.42s.\n\
+        ";
+        assert_eq!(
+            parse_baseline_tests_strict(root, mixed_banners).unwrap(),
+            vec![PathBuf::from("src/my dir/a.spec.ts")]
         );
     }
 
