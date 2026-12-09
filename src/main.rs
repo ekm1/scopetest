@@ -666,6 +666,9 @@ struct EvaluatedWhy {
     result: WhyResult,
     changed_files: Vec<PathBuf>,
     no_changes: bool,
+    /// Set when a global change (a lockfile, a test config) makes every test
+    /// run, as `affected` does.
+    run_all_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1013,19 +1016,6 @@ fn detect_git_changes_with_context(
         let changes = git.detect_changes_with_options(&base_ref, include_untracked)?;
         Ok((changes, git, base_ref))
     }
-}
-
-fn detect_git_changes(
-    root: &Path,
-    config: &Config,
-    base: Option<&str>,
-    since: Option<&str>,
-    staged: bool,
-    include_untracked: bool,
-) -> Result<ChangeSet> {
-    let (changes, _, _) =
-        detect_git_changes_with_context(root, config, base, since, staged, include_untracked)?;
-    Ok(changes)
 }
 
 fn is_in_node_modules(path: &Path) -> bool {
@@ -1964,14 +1954,16 @@ fn evaluate_why(args: &WhyArgs) -> Result<EvaluatedWhy> {
     let ignore_type_only = config.ignore_type_imports || args.ignore_type_imports;
     let cache = CacheManager::new(&root);
 
-    let (mut graph, _) = load_graph(&root, &config, &cache, args.no_cache, false, false)?;
+    let builder = GraphBuilder::new(root.clone(), config.clone());
+    let (mut graph, deleted_dependents) =
+        load_graph_with_builder(&builder, &config, &cache, args.no_cache, false, false)?;
     apply_coverage_map(&root, &mut graph, args.coverage_map.as_deref(), false)?;
 
     let cwd = std::env::current_dir()?;
     let candidate = resolve_existing_or_root_path(&root, &cwd, &args.test);
     let normalized_test = normalize_relative_to_root(&root, &candidate);
 
-    let changes = detect_git_changes(
+    let (changes, git, base_ref) = detect_git_changes_with_context(
         &root,
         &config,
         args.base.as_deref(),
@@ -1986,8 +1978,27 @@ fn evaluate_why(args: &WhyArgs) -> Result<EvaluatedWhy> {
             result: WhyResult::NotInGraph,
             changed_files: Vec::new(),
             no_changes: changes.is_empty(),
+            run_all_reason: None,
         });
     };
+
+    // The same global rules `affected` applies: lockfiles and configs can make
+    // every test run, and package.json edits mark the files using changed deps.
+    let invalidation = evaluate_invalidation(
+        &root,
+        &config,
+        &graph,
+        builder.resolver(),
+        Some(&git),
+        &changes,
+        Some(base_ref.as_str()),
+    );
+    let run_all_reason = invalidation.run_all.then(|| {
+        invalidation
+            .reason
+            .clone()
+            .unwrap_or_else(|| "a global change runs every test".to_string())
+    });
 
     let graph_test_path = graph
         .get_file_path(test_id)
@@ -2002,14 +2013,26 @@ fn evaluate_why(args: &WhyArgs) -> Result<EvaluatedWhy> {
         .collect();
     let no_changes = changes.is_empty();
 
+    // Files `affected` also starts from: package.json dependency edits and
+    // dependents of deleted files.
+    let mut seeded = changes.clone();
+    let mut extra: Vec<PathBuf> = invalidation
+        .extra_affected_files
+        .into_iter()
+        .chain(deleted_dependents)
+        .collect();
+    extra.sort();
+    seeded.modified.extend(extra);
+
     let finder = AffectedTestFinder::new(&graph);
-    let result = finder.explain_why(&graph_test_path, &changes, args.all, ignore_type_only);
+    let result = finder.explain_why(&graph_test_path, &seeded, args.all, ignore_type_only);
 
     Ok(EvaluatedWhy {
         test_display,
         result,
         changed_files,
         no_changes,
+        run_all_reason,
     })
 }
 
@@ -2034,6 +2057,30 @@ fn run_why(args: &WhyArgs) -> Result<ExitCode> {
                 );
             }
             Ok(ExitCode::FAILURE)
+        }
+        WhyResult::NotAffected if evaluated.run_all_reason.is_some() => {
+            let reason = evaluated.run_all_reason.unwrap_or_default();
+            match output_format {
+                WhyFormat::Json => {
+                    let json = WhyJsonOutput {
+                        test: evaluated.test_display,
+                        in_graph: true,
+                        affected: true,
+                        paths: Vec::new(),
+                    };
+                    println!("{}", serde_json::to_string_pretty(&json)?);
+                }
+                WhyFormat::Mermaid => {
+                    print!("{}", analytics::export_why_mermaid(&[]));
+                }
+                WhyFormat::Text => {
+                    println!(
+                        "Test '{}' IS affected by changes.\n\n{reason}, so every test runs.",
+                        evaluated.test_display
+                    );
+                }
+            }
+            Ok(ExitCode::SUCCESS)
         }
         WhyResult::NotAffected => {
             if output_format == WhyFormat::Json {
@@ -3499,6 +3546,82 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn test_why_applies_the_same_global_rules_as_affected() {
+        let repo = init_git_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","dependencies":{"lodash":"^4.17.20","dayjs":"^1.11.0"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("package-lock.json"), "{}").unwrap();
+        fs::write(
+            root.join("src/use_lodash.ts"),
+            "import _ from 'lodash'; export const f = () => _;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/use_lodash.spec.ts"),
+            "import { f } from './use_lodash'; export const t = f;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/unrelated.spec.ts"),
+            "import dayjs from 'dayjs'; export const d = dayjs;",
+        )
+        .unwrap();
+        git_cmd(&root, &["add", "."]);
+        git_cmd(&root, &["commit", "-m", "init"]);
+
+        let why = |test: &str| {
+            evaluate_why(&WhyArgs {
+                test: PathBuf::from(test),
+                base: Some("main".to_string()),
+                since: None,
+                staged: false,
+                root: Some(root.clone()),
+                no_cache: true,
+                no_barrel_expand: false,
+                ignore_type_imports: false,
+                coverage_map: None,
+                all: false,
+                format: "json".to_string(),
+            })
+            .unwrap()
+        };
+
+        // A dependency bump in package.json: files using lodash, and their tests.
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","dependencies":{"lodash":"^4.17.21","dayjs":"^1.11.0"}}"#,
+        )
+        .unwrap();
+        let lodash = why("src/use_lodash.spec.ts");
+        assert!(
+            matches!(lodash.result, WhyResult::Affected(_)),
+            "{:?}",
+            lodash.result
+        );
+        assert_eq!(lodash.run_all_reason, None);
+        let unrelated = why("src/unrelated.spec.ts");
+        assert_eq!(unrelated.result, WhyResult::NotAffected);
+        assert_eq!(unrelated.run_all_reason, None);
+
+        // A lockfile change: every test runs, and `why` says so.
+        fs::write(root.join("package-lock.json"), r#"{"changed":true}"#).unwrap();
+        let unrelated = why("src/unrelated.spec.ts");
+        assert!(
+            unrelated
+                .run_all_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("Global dependency changed")),
+            "{:?}",
+            unrelated.run_all_reason
+        );
     }
 
     #[test]
