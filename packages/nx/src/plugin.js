@@ -10,7 +10,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const CONFIG_GLOB = '**/{jest,vitest,vite}.config.{js,cjs,mjs,ts,cts,mts}';
+const CONFIG_NAMES = ['jest', 'vitest', 'vite'].flatMap((tool) =>
+  ['js', 'cjs', 'mjs', 'ts', 'cts', 'mts'].map((ext) => `${tool}.config.${ext}`),
+);
+// Flat alternation: Nx's glob matcher does not take nested braces everywhere.
+const CONFIG_GLOB = `**/{${['project.json', ...CONFIG_NAMES].join(',')}}`;
+
+const JEST_EXECUTORS = new Set(['@nx/jest:jest', '@nrwl/jest:jest']);
+const VITEST_EXECUTORS = new Set(['@nx/vite:test', '@nrwl/vite:test', '@nx/vitest:test']);
 const RUNTIME_SCRIPT = 'node_modules/@scopetest/nx/bin/scopetest-nx.js';
 
 function runnerFor(configFile) {
@@ -83,6 +90,42 @@ function nestedProjects(workspaceRoot, root, ownRoots) {
   return found;
 }
 
+/**
+ * The test config an existing Jest or Vitest target of a project.json uses,
+ * for projects whose config is not a file in their own directory: for
+ * example `"jestConfig": "package.json"` shared by every project, with a
+ * per-project `testMatch`. Options from nx.json targetDefaults apply.
+ */
+function configFromTargets(workspaceRoot, projectJsonFile, nxJson) {
+  let project;
+  try {
+    project = JSON.parse(fs.readFileSync(path.join(workspaceRoot, projectJsonFile), 'utf8'));
+  } catch {
+    return null;
+  }
+  const projectRoot = path.posix.dirname(projectJsonFile.split(path.sep).join('/'));
+  const defaults = nxJson?.targetDefaults || {};
+  const names = Object.keys(project.targets || {}).sort((a, b) => (b === 'test') - (a === 'test'));
+  for (const name of names) {
+    const target = project.targets[name] || {};
+    const executor = target.executor || defaults[name]?.executor;
+    const jest = JEST_EXECUTORS.has(executor);
+    if (!jest && !VITEST_EXECUTORS.has(executor)) continue;
+    const options = { ...defaults[executor]?.options, ...defaults[name]?.options, ...target.options };
+    const raw = jest ? options.jestConfig : options.configFile;
+    if (typeof raw !== 'string' || !raw) continue;
+    const configFile = path.posix.normalize(
+      raw
+        .replace(/\{projectRoot\}/g, projectRoot)
+        .replace(/^\{workspaceRoot\}\//, '')
+        .replace(/^\.\//, ''),
+    );
+    if (!fs.existsSync(path.join(workspaceRoot, configFile))) continue;
+    return { runner: jest ? 'jest' : 'vitest', configFile, projectRoot };
+  }
+  return null;
+}
+
 function buildTarget(runner, configFile, projectRoot, options, context, deps) {
   const namedInputs = context.nxJsonConfiguration?.namedInputs || {};
   const inputs = 'production' in namedInputs ? ['default', '^production'] : ['default', '^default'];
@@ -115,7 +158,9 @@ async function createNodesInternal(configFiles, options = {}, context) {
   const targetName = options.targetName || 'test-affected';
   const deps = rootDependencies(context.workspaceRoot);
   const byRoot = new Map();
+  const projectJsons = configFiles.filter((f) => path.basename(f) === 'project.json');
   for (const file of configFiles) {
+    if (path.basename(file) === 'project.json') continue;
     const projectRoot = path.dirname(file).split(path.sep).join('/');
     if (projectRoot === '.' && !options.includeWorkspaceRoot) continue;
     if (!isProjectRoot(context.workspaceRoot, projectRoot)) continue;
@@ -124,22 +169,38 @@ async function createNodesInternal(configFiles, options = {}, context) {
     if (!existing || priority(file) > priority(existing)) byRoot.set(projectRoot, file);
   }
 
+  // Projects without a config file of their own that name one in an existing
+  // Jest or Vitest target.
+  const fromTargets = new Map();
+  if (options.fromTargets !== false) {
+    for (const file of projectJsons) {
+      const found = configFromTargets(context.workspaceRoot, file, context.nxJsonConfiguration);
+      if (!found || byRoot.has(found.projectRoot)) continue;
+      if (found.projectRoot === '.' && !options.includeWorkspaceRoot) continue;
+      fromTargets.set(found.projectRoot, { ...found, file });
+    }
+  }
+
   const ownRoots = new Set(byRoot.keys());
   const results = [];
+  const entry = (root, runner, configFile) => ({
+    root,
+    targets: { [targetName]: buildTarget(runner, configFile, root, options, context, deps) },
+  });
   for (const [projectRoot, file] of byRoot) {
     const runner = runnerFor(file);
     const roots = [projectRoot];
     if (options.nestedProjects !== false && projectRoot !== '.') {
-      roots.push(...nestedProjects(context.workspaceRoot, projectRoot, ownRoots));
+      roots.push(
+        ...nestedProjects(context.workspaceRoot, projectRoot, ownRoots).filter((r) => !fromTargets.has(r)),
+      );
     }
     const projects = {};
-    for (const root of roots) {
-      projects[root] = {
-        root,
-        targets: { [targetName]: buildTarget(runner, file, root, options, context, deps) },
-      };
-    }
+    for (const root of roots) projects[root] = entry(root, runner, file);
     results.push([file, { projects }]);
+  }
+  for (const [root, found] of fromTargets) {
+    results.push([found.file, { projects: { [root]: entry(root, found.runner, found.configFile) } }]);
   }
   return results;
 }
@@ -216,5 +277,5 @@ module.exports = {
   createNodes,
   createNodesV2: createNodes,
   createDependencies,
-  _internal: { buildTarget, nestedProjects, runnerFor, dependenciesFromGraph, ownerLookup, CONFIG_GLOB },
+  _internal: { buildTarget, configFromTargets, nestedProjects, runnerFor, dependenciesFromGraph, ownerLookup, CONFIG_GLOB },
 };

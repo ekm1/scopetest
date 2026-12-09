@@ -141,6 +141,53 @@ test('nested projects without a config of their own share the parent config', as
   assert.deepEqual(Object.keys(off['libs/c/jest.config.ts']), ['libs/c']);
 });
 
+test('fromTargets: a project whose test target names a config elsewhere gets a target', async () => {
+  const ws = tempDir();
+  write(ws, 'package.json', JSON.stringify({ jest: { preset: 'x' } }));
+  const files = {
+    // Taiga UI style: every project points at the root package.json.
+    'projects/core/project.json': JSON.stringify({
+      targets: { test: { executor: '@nx/jest:jest', options: { jestConfig: 'package.json' } } },
+    }),
+    // Executor and config both from targetDefaults.
+    'projects/kit/project.json': JSON.stringify({ targets: { test: {} } }),
+    // Token in the path; vitest executor.
+    'libs/v/project.json': JSON.stringify({
+      targets: { unit: { executor: '@nx/vite:test', options: { configFile: '{projectRoot}/vite.unit.ts' } } },
+    }),
+    'libs/v/vite.unit.ts': '',
+    // Own config file wins over the target.
+    'libs/own/project.json': JSON.stringify({
+      targets: { test: { executor: '@nx/jest:jest', options: { jestConfig: 'package.json' } } },
+    }),
+    'libs/own/jest.config.ts': 'export default {};',
+    // Missing config, other executors: nothing.
+    'libs/gone/project.json': JSON.stringify({
+      targets: { test: { executor: '@nx/jest:jest', options: { jestConfig: 'libs/gone/jest.config.ts' } } },
+    }),
+    'libs/e2e/project.json': JSON.stringify({ targets: { e2e: { executor: '@nx/playwright:playwright' } } }),
+  };
+  for (const [rel, content] of Object.entries(files)) write(ws, rel, content);
+  const nxJsonConfiguration = {
+    targetDefaults: { test: { executor: '@nx/jest:jest', options: { jestConfig: 'package.json' } } },
+  };
+  const all = Object.keys(files).filter((f) => /project\.json$|jest\.config\./.test(f));
+  const run = (options) => createNodesFn(all, options, { workspaceRoot: ws, nxJsonConfiguration });
+  const targets = {};
+  for (const [, r] of await run({})) {
+    for (const [root, p] of Object.entries(r.projects)) targets[root] = p.targets['test-affected'];
+  }
+  assert.deepEqual(Object.keys(targets).sort(), ['libs/own', 'libs/v', 'projects/core', 'projects/kit']);
+  assert.deepEqual(targets['projects/core'].options, { runner: 'jest', config: '../../package.json' });
+  assert.ok(targets['projects/core'].inputs.includes('{workspaceRoot}/package.json'));
+  assert.deepEqual(targets['projects/kit'].options, { runner: 'jest', config: '../../package.json' });
+  assert.deepEqual(targets['libs/v'].options, { runner: 'vitest', config: 'vite.unit.ts' });
+  assert.equal(targets['libs/own'].options.config, 'jest.config.ts');
+
+  const off = (await run({ fromTargets: false })).flatMap(([, r]) => Object.keys(r.projects));
+  assert.deepEqual(off, ['libs/own']);
+});
+
 test('executor scope: excludes nested projects with a scopetest target; set for shared configs', () => {
   const { testScope } = require('../src/executors/test/executor');
   const st = { t: { executor: '@scopetest/nx:test' } };

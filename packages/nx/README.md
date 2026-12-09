@@ -18,6 +18,11 @@ that import, directly or through barrel files, something that changed.
   their own get the target too. They run their own tests through the parent
   config, the way `@nx/jest:jest` targets that share one `jestConfig` do, and
   the parent skips their tests.
+- Projects with no config file of their own get the target too when an
+  existing `@nx/jest:jest`, `@nx/vite:test` or `@nx/vitest:test` target names
+  a config elsewhere, for example `"jestConfig": "package.json"` shared by
+  every project. Options from `targetDefaults` count. The project runs only
+  its own test files through that config.
 - **Extra project dependencies** from scopetest's graph (`createDependencies`).
   This covers imports Nx does not see, for example spec files excluded by
   `.nxignore`, mocks, `import.meta.glob`, workers and imported assets. Nx
@@ -91,7 +96,8 @@ something, for example after the base branch moves. The test suite checks this.
         "alwaysRun": ["**/spec/types/**"],
         "dependencies": true,
         "includeWorkspaceRoot": false,
-        "nestedProjects": true
+        "nestedProjects": true,
+        "fromTargets": true
       }
     }
   ]
@@ -106,6 +112,7 @@ something, for example after the base branch moves. The test suite checks this.
 | `dependencies` | `true` | Set to `false` to skip adding dependencies from scopetest's graph. |
 | `includeWorkspaceRoot` | `false` | Also add a target for a config file at the workspace root. |
 | `nestedProjects` | `true` | Give nested projects without a config of their own a target that uses the parent config. |
+| `fromTargets` | `true` | Give projects without a config file a target when an existing Jest or Vitest target names a config elsewhere. |
 
 Executor options (set them in `targetDefaults` or `project.json`): `args`
 (extra Jest CLI arguments, for example `["--ci"]`), `vitestOptions` (extra

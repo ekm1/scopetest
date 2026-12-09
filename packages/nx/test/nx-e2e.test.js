@@ -195,3 +195,39 @@ test('nx: nested projects sharing a parent jest config each run only their own t
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('nx: projects sharing the root package.json jest config through @nx/jest:jest targets', { skip, timeout: 300000 }, () => {
+  const root = makeWorkspace();
+  try {
+    const dir = path.join(root, 'ran');
+    const markerTest = (name) =>
+      `const fs = require('node:fs');\nconst m = require('./m.js');\n` +
+      `test('${name}', () => { fs.mkdirSync(${JSON.stringify(dir)}, { recursive: true }); fs.writeFileSync(${JSON.stringify(path.join(dir, name))}, ''); expect(m.v).toBe(1); });\n`;
+    const target = { test: { executor: '@nx/jest:jest', options: { jestConfig: 'package.json' } } };
+    const files = {
+      'package.json': JSON.stringify({ name: 'fixture', private: true, jest: { testEnvironment: 'node', testMatch: ['**/projects/**/*.spec.js'] } }),
+      'projects/p1/project.json': JSON.stringify({ name: 'p1', targets: target }),
+      'projects/p1/m.js': 'module.exports = { v: 1 };\n',
+      'projects/p1/m.spec.js': markerTest('p1'),
+      'projects/p2/project.json': JSON.stringify({ name: 'p2', targets: target }),
+      'projects/p2/m.js': 'module.exports = { v: 1 };\n',
+      'projects/p2/m.spec.js': markerTest('p2'),
+    };
+    for (const [rel, content] of Object.entries(files)) write(root, rel, content);
+    git(root, 'add', '.');
+    git(root, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'projects');
+    git(root, 'branch', '-f', 'main', 'HEAD');
+
+    const p1 = JSON.parse(nx(root, 'show', 'project', 'p1', '--json').out.trim().split('\n').find((l) => l.startsWith('{')));
+    assert.deepEqual(p1.targets['test-affected'].options, { runner: 'jest', config: '../../package.json' });
+
+    fs.appendFileSync(path.join(root, 'projects/p2/m.js'), '// edit\n');
+    const r = nx(root, 'run-many', '-t', 'test-affected', '-p', 'p1', 'p2', '--outputStyle=static');
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(ran(root), ['p2'], r.out);
+    assert.match(r.out, /scopetest: running 1 of 2 test files/);
+    assert.match(r.out, /scopetest: running 0 of 2 test files/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

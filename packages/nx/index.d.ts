@@ -11,6 +11,12 @@ export interface ScopetestNxPluginOptions {
    * parent config. Default: true.
    */
   nestedProjects?: boolean;
+  /**
+   * Give projects without a config file of their own a target when an
+   * existing @nx/jest:jest or @nx/vite:test target names a config elsewhere,
+   * such as `"jestConfig": "package.json"`. Default: true.
+   */
+  fromTargets?: boolean;
   /** dependsOn for the inferred target, e.g. ["build"]. */
   dependsOn?: Array<string | Record<string, unknown>>;
 }
