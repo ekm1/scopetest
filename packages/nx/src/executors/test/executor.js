@@ -5,6 +5,7 @@ const path = require('node:path');
 const { computeSelection, forProject, writeFilterFile } = require('../../select');
 const { runJest } = require('../../runners/jest');
 const { runVitest } = require('../../runners/vitest');
+const { runAngular } = require('../../runners/angular');
 
 const posix = (p) => p.split(path.sep).join('/').replace(/\/+$/, '');
 
@@ -68,6 +69,8 @@ module.exports = async function scopetestTestExecutor(options, context) {
       success = await runJest({ ...common, args: options.args || [] });
     } else if (options.runner === 'vitest') {
       success = await runVitest({ ...common, options: options.vitestOptions || {} });
+    } else if (options.runner === 'angular') {
+      success = await runAngular({ workspaceRoot, context, targetName: options.target || 'test', selection, log });
     } else {
       log(`scopetest: unknown runner "${options.runner}"`);
       success = false;

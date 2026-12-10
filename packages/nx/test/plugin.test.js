@@ -13,7 +13,7 @@ const [glob, createNodesFn] = plugin.createNodes;
 
 async function nodesFor(files, { rootDeps = {}, namedInputs = {}, options = {} } = {}) {
   const ws = tempDir();
-  write(ws, 'package.json', JSON.stringify({ devDependencies: rootDeps }));
+  write(ws, 'package.json', JSON.stringify({ workspaces: ['libs/*', 'apps/*'], devDependencies: rootDeps }));
   for (const [rel, content] of Object.entries(files)) write(ws, rel, content);
   const configFiles = Object.keys(files).filter((f) => /(jest|vitest|vite)\.config\./.test(f));
   const results = await createNodesFn(configFiles, options, {
@@ -136,12 +136,9 @@ test('nested projects without a config of their own share the parent config', as
 
   // n2 has its own config: its own target, and its nested project inherits from it.
   assert.deepEqual(Object.keys(byFile['libs/c/n2/jest.config.ts']).sort(), ['libs/c/n2', 'libs/c/n2/inner']);
-
-  const off = Object.fromEntries((await run({ nestedProjects: false })).map(([file, r]) => [file, r.projects]));
-  assert.deepEqual(Object.keys(off['libs/c/jest.config.ts']), ['libs/c']);
 });
 
-test('fromTargets: a project whose test target names a config elsewhere gets a target', async () => {
+test('a project whose test target names a config elsewhere gets a target', async () => {
   const ws = tempDir();
   write(ws, 'package.json', JSON.stringify({ jest: { preset: 'x' } }));
   const files = {
@@ -183,9 +180,6 @@ test('fromTargets: a project whose test target names a config elsewhere gets a t
   assert.deepEqual(targets['projects/kit'].options, { runner: 'jest', config: '../../package.json' });
   assert.deepEqual(targets['libs/v'].options, { runner: 'vitest', config: 'vite.unit.ts' });
   assert.equal(targets['libs/own'].options.config, 'jest.config.ts');
-
-  const off = (await run({ fromTargets: false })).flatMap(([, r]) => Object.keys(r.projects));
-  assert.deepEqual(off, ['libs/own']);
 });
 
 test('a package.json outside the package-manager workspaces is not a project', async () => {
@@ -213,9 +207,20 @@ test('a package.json outside the package-manager workspaces is not a project', a
     const roots = results.flatMap(([, r]) => Object.keys(r.projects)).sort();
     assert.deepEqual(roots, ['apps/withproject', 'packages/a'], JSON.stringify(manifest));
   }
-  // No workspaces declared: any package.json counts, as before.
-  const nodes = await nodesFor({ 'tools/t/package.json': '{}', 'tools/t/vitest.config.ts': '' });
-  assert.deepEqual(Object.keys(nodes), ['tools/t']);
+  // As Nx: no workspaces declared means no package.json projects; lerna.json
+  // declares `packages/*` by default; only negative patterns mean all others.
+  const { workspacePackages } = require('../src/plugin')._internal;
+  const ws = tempDir();
+  write(ws, 'package.json', '{}');
+  assert.equal(workspacePackages(ws)('tools/t'), false);
+  assert.equal(workspacePackages(ws, { NX_INFER_ALL_PACKAGE_JSONS: 'true' }), null);
+  write(ws, 'lerna.json', '{}');
+  assert.equal(workspacePackages(ws)('packages/p'), true);
+  assert.equal(workspacePackages(ws)('tools/t'), false);
+  const neg = tempDir();
+  write(neg, 'package.json', JSON.stringify({ workspaces: ['!tools/t'] }));
+  assert.equal(workspacePackages(neg)('libs/x'), true);
+  assert.equal(workspacePackages(neg)('tools/t'), false);
 });
 
 test('parseTestScript accepts only plain vitest/jest commands', () => {
@@ -243,7 +248,7 @@ test('parseTestScript accepts only plain vitest/jest commands', () => {
   }
 });
 
-test('fromScripts: config-less workspace packages whose test script runs vitest or jest', async () => {
+test('config-less workspace packages whose test script runs vitest or jest', async () => {
   const ws = tempDir();
   write(ws, 'package.json', JSON.stringify({ workspaces: ['packages/*'] }));
   const pkg = (test) => JSON.stringify({ name: 'x', scripts: { test } });
@@ -275,9 +280,120 @@ test('fromScripts: config-less workspace packages whose test script runs vitest 
   assert.deepEqual(targets['packages/filtered'].options, { runner: 'vitest', filters: ['src'] });
   assert.deepEqual(targets['packages/jestcfg'].options, { runner: 'jest', config: 'jest.unit.js' });
   assert.deepEqual(targets['packages/own'].options, { runner: 'vitest', config: 'vitest.config.ts' });
+});
 
-  const off = (await run({ fromScripts: false })).flatMap(([, r]) => Object.keys(r.projects));
-  assert.deepEqual(off, ['packages/own']);
+test('mirrors dependsOn and inputs of the target that runs the tests today', async () => {
+  const ws = tempDir();
+  write(ws, 'package.json', JSON.stringify({ workspaces: ['packages/*'] }));
+  const files = {
+    // Script target (TanStack Router): targetDefaults by target name.
+    'packages/script/package.json': JSON.stringify({ name: 's', scripts: { 'test:unit': 'vitest', test: 'pnpm lint && pnpm test:unit' } }),
+    'packages/script/vite.config.ts': 'export default { test: {} }',
+    // project.json executor target (Ghostfolio): targetDefaults by executor win over name.
+    'libs/jest/project.json': JSON.stringify({ targets: { test: { executor: '@nx/jest:jest', options: { jestConfig: 'libs/jest/jest.config.ts' } } } }),
+    'libs/jest/jest.config.ts': '',
+    // project.json target overrides targetDefaults.
+    'libs/own/project.json': JSON.stringify({ targets: { test: { executor: '@analogjs/vitest-angular:test', dependsOn: ['prep'] } } }),
+    'libs/own/vitest.config.mts': '',
+    // Inferred by @nx/jest/plugin under a custom name.
+    'libs/inferred/project.json': '{}',
+    'libs/inferred/jest.config.ts': '',
+  };
+  for (const [rel, content] of Object.entries(files)) write(ws, rel, content);
+  const nxJsonConfiguration = {
+    plugins: [{ plugin: '@nx/jest/plugin', options: { targetName: 'unit' } }],
+    targetDefaults: {
+      'test:unit': { dependsOn: ['^build'], inputs: ['default', '^production', 'dependentTaskOutputs'] },
+      '@nx/jest:jest': { inputs: ['default', '^production', { env: 'TEST_TZ' }] },
+      test: { dependsOn: ['never-used-for-jest-executor'] },
+      unit: { dependsOn: ['^compile'] },
+    },
+  };
+  const run = (options) =>
+    createNodesFn(Object.keys(files), options, { workspaceRoot: ws, nxJsonConfiguration });
+  const targets = {};
+  for (const [, r] of await run({})) {
+    for (const [root, p] of Object.entries(r.projects)) targets[root] = p.targets['test-affected'];
+  }
+  assert.deepEqual(targets['packages/script'].dependsOn, ['^build']);
+  assert.deepEqual(targets['packages/script'].inputs.slice(0, 3), ['default', '^production', 'dependentTaskOutputs']);
+  assert.ok(targets['packages/script'].inputs.some((i) => i.runtime), 'selection hash still an input');
+
+  assert.equal(targets['libs/jest'].dependsOn, undefined);
+  assert.ok(targets['libs/jest'].inputs.some((i) => i.env === 'TEST_TZ'));
+  assert.deepEqual(targets['libs/own'].dependsOn, ['prep']);
+  assert.deepEqual(targets['libs/inferred'].dependsOn, ['^compile']);
+
+  // An explicit dependsOn option wins.
+  const explicit = await run({ dependsOn: ['x'] });
+  const scriptTarget = explicit.flatMap(([, r]) => Object.entries(r.projects)).find(([root]) => root === 'packages/script')[1];
+  assert.deepEqual(scriptTarget.targets['test-affected'].dependsOn, ['x']);
+});
+
+test('mirroring follows Nx layering: "..." spreads, partial targets, inferred targets', async () => {
+  const { testTargetLike } = require('../src/plugin')._internal;
+  const ws = tempDir();
+  const files = {
+    // package.json nx.targets extends targetDefaults with "..." (TanStack Router).
+    'packages/p/package.json': JSON.stringify({
+      scripts: { 'test:unit': 'vitest' },
+      nx: { targets: { 'test:unit': { inputs: ['...', '{workspaceRoot}/extra.json'] } } },
+    }),
+    // A partial project.json target over the target @nx/jest/plugin infers (Fundamental NGX).
+    'libs/i18n/project.json': JSON.stringify({ targets: { test: { dependsOn: ['i18n-sync'] } } }),
+  };
+  for (const [rel, content] of Object.entries(files)) write(ws, rel, content);
+  const nxJson = {
+    plugins: ['@nx/jest/plugin'],
+    targetDefaults: { 'test:unit': { inputs: ['default', 'dependentTaskOutputs'], dependsOn: ['^build'] } },
+  };
+  assert.deepEqual(testTargetLike(ws, 'packages/p', 'vitest', nxJson), {
+    name: 'test:unit',
+    dependsOn: ['^build'],
+    inputs: ['default', 'dependentTaskOutputs', '{workspaceRoot}/extra.json'],
+  });
+  assert.deepEqual(testTargetLike(ws, 'libs/i18n', 'jest', nxJson).dependsOn, ['i18n-sync']);
+  // A nested project without a config of its own gets no inferred target.
+  assert.equal(testTargetLike(ws, 'libs/i18n', 'jest', nxJson, { hasOwnConfig: false }), null);
+  // "..." with nothing below it falls back to the plugin's own default inputs.
+  write(ws, 'libs/x/project.json', JSON.stringify({ targets: { test: { executor: '@nx/vitest:test', inputs: ['...', '{projectRoot}/x'] } } }));
+  write(ws, 'libs/x/vitest.config.ts', '');
+  const [[, r]] = await createNodesFn(['libs/x/vitest.config.ts'], {}, { workspaceRoot: ws, nxJsonConfiguration: {} });
+  assert.deepEqual(r.projects['libs/x'].targets['test-affected'].inputs.slice(0, 3), ['default', '^default', '{projectRoot}/x']);
+});
+
+test('Angular unit-test targets: the target runs that builder, not vitest', async () => {
+  const ws = tempDir();
+  write(ws, 'package.json', '{}');
+  const files = {
+    'libs/state/project.json': JSON.stringify({
+      sourceRoot: 'libs/state/src',
+      targets: {
+        build: { executor: '@nx/angular:package' },
+        test: { executor: '@nx/angular:unit-test', options: { buildTarget: 'state:build' } },
+      },
+    }),
+    'libs/state/vitest.config.mts': '',
+    // Executor given by targetDefaults only.
+    'libs/cdk/project.json': JSON.stringify({ targets: { unit: {} } }),
+    'libs/plain/project.json': '{}',
+    'libs/plain/vitest.config.ts': '',
+  };
+  for (const [rel, content] of Object.entries(files)) write(ws, rel, content);
+  const nxJsonConfiguration = {
+    targetDefaults: {
+      unit: { executor: '@angular/build:unit-test' },
+      '@nx/angular:unit-test': { dependsOn: ['^build'] },
+    },
+  };
+  const targets = {};
+  for (const [, r] of await createNodesFn(Object.keys(files), {}, { workspaceRoot: ws, nxJsonConfiguration })) {
+    for (const [root, p] of Object.entries(r.projects)) targets[root] = p.targets['test-affected'];
+  }
+  assert.deepEqual(targets['libs/state'].options, { runner: 'angular', target: 'test' });
+  assert.deepEqual(targets['libs/state'].dependsOn, ['^build']);
+  assert.deepEqual(targets['libs/cdk'].options, { runner: 'angular', target: 'unit' });
+  assert.equal(targets['libs/plain'].options.runner, 'vitest');
 });
 
 test('executor scope: excludes nested projects with a scopetest target; set for shared configs', () => {

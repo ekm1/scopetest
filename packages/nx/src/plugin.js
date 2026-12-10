@@ -18,7 +18,18 @@ const CONFIG_GLOB = `**/{${['project.json', 'package.json', ...CONFIG_NAMES].joi
 
 const JEST_EXECUTORS = new Set(['@nx/jest:jest', '@nrwl/jest:jest']);
 const VITEST_EXECUTORS = new Set(['@nx/vite:test', '@nrwl/vite:test', '@nx/vitest:test']);
+const VITEST_LIKE_EXECUTORS = new Set([...VITEST_EXECUTORS, '@analogjs/vitest-angular:test', '@analogjs/platform:vitest']);
+// Angular's unit-test builder compiles specs itself; the target runs it.
+const ANGULAR_UNIT_TEST_EXECUTORS = new Set(['@nx/angular:unit-test', '@angular/build:unit-test']);
 const RUNTIME_SCRIPT = 'node_modules/@scopetest/nx/bin/scopetest-nx.js';
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
 
 function runnerFor(configFile) {
   return path.basename(configFile).startsWith('jest.') ? 'jest' : 'vitest';
@@ -42,18 +53,18 @@ function configuresTests(workspaceRoot, configFile) {
 }
 
 /**
- * Package-manager workspace globs (package.json `workspaces`, pnpm-workspace.yaml),
- * or null when the repository declares none.
+ * Which directories Nx reads a package.json project from, as Nx 22 decides:
+ * package.json `workspaces`, pnpm-workspace.yaml and lerna.json `packages`
+ * (default `packages/*`). With none, no package.json outside a project.json
+ * directory is a project; with only negative patterns, every other one is.
+ * Returns null when every package.json counts (NX_INFER_ALL_PACKAGE_JSONS).
  */
-function workspacePackages(workspaceRoot) {
+function workspacePackages(workspaceRoot, env = process.env) {
+  if (env.NX_INFER_ALL_PACKAGE_JSONS === 'true') return null;
   const patterns = [];
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(workspaceRoot, 'package.json'), 'utf8'));
-    const ws = Array.isArray(pkg.workspaces) ? pkg.workspaces : pkg.workspaces?.packages;
-    if (Array.isArray(ws)) patterns.push(...ws);
-  } catch {
-    // no package.json
-  }
+  const pkg = readJson(path.join(workspaceRoot, 'package.json'));
+  const ws = Array.isArray(pkg?.workspaces) ? pkg.workspaces : pkg?.workspaces?.packages;
+  if (Array.isArray(ws)) patterns.push(...ws);
   try {
     const yaml = fs.readFileSync(path.join(workspaceRoot, 'pnpm-workspace.yaml'), 'utf8');
     let inPackages = false;
@@ -68,11 +79,16 @@ function workspacePackages(workspaceRoot) {
   } catch {
     // not pnpm
   }
-  if (!patterns.length) return null;
+  if (fs.existsSync(path.join(workspaceRoot, 'lerna.json'))) {
+    const lerna = readJson(path.join(workspaceRoot, 'lerna.json'));
+    patterns.push(...(Array.isArray(lerna?.packages) && lerna.packages.length ? lerna.packages : ['packages/*']));
+  }
   const { globToRegExp } = require('./select')._internal;
   const clean = (p) => p.replace(/^\.\//, '').replace(/\/(package\.json)?$/, '');
-  const include = patterns.filter((p) => !p.startsWith('!')).map((p) => globToRegExp(clean(p)));
-  const exclude = patterns.filter((p) => p.startsWith('!')).map((p) => globToRegExp(clean(p.slice(1))));
+  const positive = patterns.filter((p) => !p.startsWith('!'));
+  const negative = patterns.filter((p) => p.startsWith('!'));
+  const include = (negative.length && !positive.length ? ['**'] : positive).map((p) => globToRegExp(clean(p)));
+  const exclude = negative.map((p) => globToRegExp(clean(p.slice(1))));
   return (dir) => include.some((re) => re.test(dir)) && !exclude.some((re) => re.test(dir));
 }
 
@@ -163,7 +179,7 @@ function configFromTargets(workspaceRoot, projectJsonFile, nxJson) {
         .replace(/^\.\//, ''),
     );
     if (!fs.existsSync(path.join(workspaceRoot, configFile))) continue;
-    return { runner: jest ? 'jest' : 'vitest', configFile, projectRoot };
+    return { runner: jest ? 'jest' : 'vitest', configFile, projectRoot, targetName: name };
   }
   return null;
 }
@@ -216,15 +232,101 @@ function parseTestScript(script) {
   return { runner: tool, config, filters };
 }
 
-function buildTarget(runner, configFile, projectRoot, options, context, deps, filters = []) {
+// Nx plugins that infer a test target from a config file, and the option
+// naming it.
+const INFERRING_PLUGINS = {
+  jest: [['@nx/jest/plugin', 'targetName'], ['@nx/jest', 'targetName']],
+  vitest: [
+    ['@nx/vite/plugin', 'testTargetName'],
+    ['@nx/vite', 'testTargetName'],
+    ['@nx/vitest', 'testTargetName'],
+    ['@nx/vitest/plugin', 'testTargetName'],
+  ],
+};
+
+/** Nx's `"..."` in a target array: the value of the layer below, spread in place. */
+function spread(lower, upper) {
+  if (upper === undefined) return lower;
+  if (Array.isArray(upper) && upper.includes('...')) {
+    return upper.flatMap((item) => (item === '...' ? lower ?? ['...'] : [item]));
+  }
+  return upper;
+}
+
+/**
+ * The target that already runs this project's tests with `runner`, if any:
+ * its name and the `dependsOn` and `inputs` Nx gives it.
+ *
+ * Found as Nx layers targets: a project.json target with a known executor or
+ * a plain vitest/jest command, then a package.json `test` or `test:unit`
+ * script, then (for a project with a config file of its own) the target an Nx
+ * plugin infers from that file. Its values are then layered as Nx layers them:
+ * targetDefaults (by executor, else by name), under package.json `nx.targets`,
+ * under project.json, with `"..."` spreading the layer below.
+ */
+function testTargetLike(workspaceRoot, projectRoot, runner, nxJson, { preferName, hasOwnConfig = true } = {}) {
+  const targetDefaults = nxJson?.targetDefaults || {};
+  const dir = path.join(workspaceRoot, projectRoot);
+  const rank = (name) => (name === preferName ? 0 : name === 'test' ? 1 : name === 'test:unit' ? 2 : 3);
+  const order = (names) => [...names].sort((a, b) => rank(a) - rank(b));
+  const project = readJson(path.join(dir, 'project.json'));
+  const pkg = readJson(path.join(dir, 'package.json'));
+  const projectTargets = project?.targets || {};
+  const pkgTargets = pkg?.nx?.targets || {};
+
+  const commandOf = (t) => t?.command || t?.options?.command;
+  const runs = (target) => {
+    const executor = target.executor;
+    if (runner === 'angular') return ANGULAR_UNIT_TEST_EXECUTORS.has(executor);
+    if (runner === 'jest' ? JEST_EXECUTORS.has(executor) : VITEST_LIKE_EXECUTORS.has(executor)) return true;
+    const command = commandOf(target);
+    return typeof command === 'string' && parseTestScript(command)?.runner === runner;
+  };
+
+  let found = null;
+  for (const name of order(Object.keys(projectTargets))) {
+    const target = projectTargets[name] || {};
+    if (runs(target)) {
+      found = { name, executor: target.executor || (commandOf(target) ? 'nx:run-commands' : undefined) };
+      break;
+    }
+  }
+  if (!found && runner !== 'angular') {
+    const scripts = pkg?.scripts || {};
+    const name = order(['test', 'test:unit']).find((n) => parseTestScript(scripts[n])?.runner === runner);
+    if (name) found = { name, executor: projectTargets[name]?.executor || 'nx:run-script' };
+  }
+  if (!found && hasOwnConfig && runner !== 'angular') {
+    for (const plugin of nxJson?.plugins || []) {
+      const pluginName = typeof plugin === 'string' ? plugin : plugin?.plugin;
+      const option = INFERRING_PLUGINS[runner].find(([p]) => p === pluginName)?.[1];
+      if (!option) continue;
+      const name = (typeof plugin === 'object' && plugin.options?.[option]) || 'test';
+      found = { name, executor: projectTargets[name]?.executor || 'nx:run-commands' };
+      break;
+    }
+  }
+  if (!found) return null;
+
+  const defaults = (found.executor && targetDefaults[found.executor]) || targetDefaults[found.name] || {};
+  const value = (key) => spread(spread(defaults[key], pkgTargets[found.name]?.[key]), projectTargets[found.name]?.[key]);
+  return { name: found.name, dependsOn: value('dependsOn'), inputs: value('inputs') };
+}
+
+function buildTarget(runner, configFile, projectRoot, options, context, deps, filters = [], like = null) {
   const namedInputs = context.nxJsonConfiguration?.namedInputs || {};
-  const inputs = 'production' in namedInputs ? ['default', '^production'] : ['default', '^default'];
+  // Same inputs as the target that runs these tests today (named inputs, env,
+  // shared files), plus what decides the selection.
+  const ownDefaults = 'production' in namedInputs ? ['default', '^production'] : ['default', '^default'];
+  const inputs = Array.isArray(like?.inputs) ? spread(ownDefaults, like.inputs) : [...ownDefaults];
   if (configFile) {
     const configRoot = path.dirname(configFile).split(path.sep).join('/');
     // A config shared from a parent directory is not among this project's files.
     if (configRoot !== projectRoot) inputs.push(`{workspaceRoot}/${configFile}`);
   }
-  if (deps[runner]) inputs.push({ externalDependencies: [runner] });
+  if (deps[runner] && !inputs.some((i) => i?.externalDependencies?.includes(runner))) {
+    inputs.push({ externalDependencies: [runner] });
+  }
   inputs.push(
     // What this project would run: different selections never share a cache entry.
     { runtime: `node ${RUNTIME_SCRIPT} hash ${projectRoot}` },
@@ -245,7 +347,10 @@ function buildTarget(runner, configFile, projectRoot, options, context, deps, fi
     },
   };
   if (filters.length) target.options.filters = filters;
-  if (options.dependsOn) target.dependsOn = options.dependsOn;
+  // Whatever the existing test target needs first (for example `^build`
+  // when packages import each other's build output) this one needs too.
+  const dependsOn = options.dependsOn ?? like?.dependsOn?.filter((d) => d !== '...');
+  if (dependsOn) target.dependsOn = dependsOn;
   return target;
 }
 
@@ -266,63 +371,94 @@ async function createNodesInternal(configFiles, options = {}, context) {
     if (!existing || priority(file) > priority(existing)) byRoot.set(projectRoot, file);
   }
 
+  // Projects whose tests run through Angular's unit-test builder: it compiles
+  // the specs itself, so the target runs that builder rather than vitest.
+  const fromAngular = new Map();
+  const defaults = context.nxJsonConfiguration?.targetDefaults || {};
+  for (const file of projectJsons) {
+    const root = path.posix.dirname(file.split(path.sep).join('/'));
+    if (root === '.' && !options.includeWorkspaceRoot) continue;
+    const targets = readJson(path.join(context.workspaceRoot, file))?.targets || {};
+    const name = Object.keys(targets)
+      .sort((a, b) => (b === 'test') - (a === 'test'))
+      .find((n) => ANGULAR_UNIT_TEST_EXECUTORS.has(targets[n]?.executor || defaults[n]?.executor));
+    if (name) fromAngular.set(root, { targetName: name, file });
+  }
+  for (const root of fromAngular.keys()) byRoot.delete(root);
+
   // Projects without a config file of their own that name one in an existing
   // Jest or Vitest target.
   const fromTargets = new Map();
-  if (options.fromTargets !== false) {
-    for (const file of projectJsons) {
-      const found = configFromTargets(context.workspaceRoot, file, context.nxJsonConfiguration);
-      if (!found || byRoot.has(found.projectRoot)) continue;
-      if (found.projectRoot === '.' && !options.includeWorkspaceRoot) continue;
-      fromTargets.set(found.projectRoot, { ...found, file });
-    }
+  for (const file of projectJsons) {
+    const found = configFromTargets(context.workspaceRoot, file, context.nxJsonConfiguration);
+    if (!found || byRoot.has(found.projectRoot) || fromAngular.has(found.projectRoot)) continue;
+    if (found.projectRoot === '.' && !options.includeWorkspaceRoot) continue;
+    fromTargets.set(found.projectRoot, { ...found, file });
   }
 
   // Workspace packages whose `test` script runs vitest or jest directly,
   // without a config file next to them.
   const fromScripts = new Map();
-  if (options.fromScripts !== false) {
-    for (const file of packageJsons) {
-      const root = path.posix.dirname(file.split(path.sep).join('/'));
-      if (root === '.' || byRoot.has(root) || fromTargets.has(root)) continue;
-      if (!isProjectRoot(context.workspaceRoot, root, isWorkspacePackage)) continue;
-      let pkg;
-      try {
-        pkg = JSON.parse(fs.readFileSync(path.join(context.workspaceRoot, file), 'utf8'));
-      } catch {
-        continue;
-      }
-      const parsed = parseTestScript(pkg.scripts?.test);
-      if (!parsed) continue;
-      const configFile = parsed.config ? path.posix.normalize(`${root}/${parsed.config}`) : null;
-      if (configFile && !fs.existsSync(path.join(context.workspaceRoot, configFile))) continue;
-      fromScripts.set(root, { ...parsed, configFile, file });
+  for (const file of packageJsons) {
+    const root = path.posix.dirname(file.split(path.sep).join('/'));
+    if (root === '.' || byRoot.has(root) || fromTargets.has(root) || fromAngular.has(root)) continue;
+    if (!isProjectRoot(context.workspaceRoot, root, isWorkspacePackage)) continue;
+    let pkg;
+    try {
+      pkg = JSON.parse(fs.readFileSync(path.join(context.workspaceRoot, file), 'utf8'));
+    } catch {
+      continue;
     }
+    const parsed = parseTestScript(pkg.scripts?.test);
+    if (!parsed) continue;
+    const configFile = parsed.config ? path.posix.normalize(`${root}/${parsed.config}`) : null;
+    if (configFile && !fs.existsSync(path.join(context.workspaceRoot, configFile))) continue;
+    fromScripts.set(root, { ...parsed, configFile, file });
   }
 
-  const ownRoots = new Set(byRoot.keys());
+  const ownRoots = new Set([...byRoot.keys(), ...fromAngular.keys()]);
   const results = [];
-  const entry = (root, runner, configFile, filters) => ({
+  const like = (root, runner, preferName, hasOwnConfig) =>
+    testTargetLike(context.workspaceRoot, root, runner, context.nxJsonConfiguration, { preferName, hasOwnConfig });
+  const entry = (root, runner, configFile, filters, preferName, hasOwnConfig = false) => ({
     root,
-    targets: { [targetName]: buildTarget(runner, configFile, root, options, context, deps, filters) },
+    targets: {
+      [targetName]: buildTarget(
+        runner,
+        configFile,
+        root,
+        options,
+        context,
+        deps,
+        filters,
+        like(root, runner, preferName, hasOwnConfig),
+      ),
+    },
   });
   for (const [projectRoot, file] of byRoot) {
     const runner = runnerFor(file);
     const roots = [projectRoot];
-    if (options.nestedProjects !== false && projectRoot !== '.') {
+    if (projectRoot !== '.') {
       roots.push(
-        ...nestedProjects(context.workspaceRoot, projectRoot, ownRoots).filter((r) => !fromTargets.has(r) && !fromScripts.has(r)),
+        ...nestedProjects(context.workspaceRoot, projectRoot, ownRoots).filter(
+          (r) => !fromTargets.has(r) && !fromScripts.has(r) && !fromAngular.has(r),
+        ),
       );
     }
     const projects = {};
-    for (const root of roots) projects[root] = entry(root, runner, file);
+    for (const root of roots) projects[root] = entry(root, runner, file, [], undefined, root === projectRoot);
     results.push([file, { projects }]);
   }
   for (const [root, found] of fromTargets) {
-    results.push([found.file, { projects: { [root]: entry(root, found.runner, found.configFile) } }]);
+    results.push([found.file, { projects: { [root]: entry(root, found.runner, found.configFile, [], found.targetName) } }]);
   }
   for (const [root, found] of fromScripts) {
-    results.push([found.file, { projects: { [root]: entry(root, found.runner, found.configFile, found.filters) } }]);
+    results.push([found.file, { projects: { [root]: entry(root, found.runner, found.configFile, found.filters, 'test') } }]);
+  }
+  for (const [root, found] of fromAngular) {
+    const node = entry(root, 'angular', null, [], found.targetName);
+    node.targets[targetName].options.target = found.targetName;
+    results.push([found.file, { projects: { [root]: node } }]);
   }
   return results;
 }
@@ -399,5 +535,5 @@ module.exports = {
   createNodes,
   createNodesV2: createNodes,
   createDependencies,
-  _internal: { buildTarget, configFromTargets, parseTestScript, workspacePackages, nestedProjects, runnerFor, dependenciesFromGraph, ownerLookup, CONFIG_GLOB },
+  _internal: { buildTarget, configFromTargets, testTargetLike, parseTestScript, workspacePackages, nestedProjects, runnerFor, dependenciesFromGraph, ownerLookup, CONFIG_GLOB },
 };

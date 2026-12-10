@@ -23,6 +23,27 @@ that import, directly or through barrel files, something that changed.
   a config elsewhere, for example `"jestConfig": "package.json"` shared by
   every project. Options from `targetDefaults` count. The project runs only
   its own test files through that config.
+- Workspace packages with no config file get the target when their
+  `package.json` `test` script is a plain `vitest` or `jest` command, such as
+  `vitest run src`. Path filters in the script are kept.
+- **Angular unit-test projects.** A project with an `@nx/angular:unit-test` or
+  `@angular/build:unit-test` target gets a target that runs that target, with
+  `include` set to the selected spec files. Angular's builder compiles the
+  specs itself, so running `vitest` directly would not work. The spec list
+  follows the target's own `include` and `exclude`, relative to the source
+  root, as the builder reads them.
+- **The same `dependsOn` and `inputs` as today's test target.** The plugin
+  finds the target that runs the project's tests today: a `project.json`
+  target, a `package.json` `test` or `test:unit` script, or the target
+  `@nx/jest`, `@nx/vite` or `@nx/vitest` infers. It copies that target's
+  `dependsOn` and `inputs`, layered the way Nx layers them: `targetDefaults`
+  by executor, then by name, then `package.json`, then `project.json`, with
+  `"..."` spreading the layer below. So when tests import other packages'
+  build output (`dependsOn: ["^build"]`), the target builds them first, and an
+  input such as `{ "env": "TEST_TZ" }` keeps invalidating the cache.
+- Directories with only a `package.json` count as projects when Nx would read
+  them as projects: inside `package.json` `workspaces`, `pnpm-workspace.yaml`
+  or `lerna.json` `packages`.
 - **Extra project dependencies** from scopetest's graph (`createDependencies`).
   This covers imports Nx does not see, for example spec files excluded by
   `.nxignore`, mocks, `import.meta.glob`, workers and imported assets. Nx
@@ -95,9 +116,7 @@ something, for example after the base branch moves. The test suite checks this.
         "dependsOn": ["build"],
         "alwaysRun": ["**/spec/types/**"],
         "dependencies": true,
-        "includeWorkspaceRoot": false,
-        "nestedProjects": true,
-        "fromTargets": true
+        "includeWorkspaceRoot": false
       }
     }
   ]
@@ -107,12 +126,10 @@ something, for example after the base branch moves. The test suite checks this.
 | Option | Default | Meaning |
 |---|---|---|
 | `targetName` | `test-affected` | Name of the inferred target. |
-| `dependsOn` | none | `dependsOn` for the target, for example when tests need a build first. |
+| `dependsOn` | mirrored | `dependsOn` for the target. By default it is copied from the project's existing test target. |
 | `alwaysRun` | `[]` | Globs of test files that always run when their project runs. Use it for tests static analysis cannot see into, such as type tests that compile code from strings. |
 | `dependencies` | `true` | Set to `false` to skip adding dependencies from scopetest's graph. |
 | `includeWorkspaceRoot` | `false` | Also add a target for a config file at the workspace root. |
-| `nestedProjects` | `true` | Give nested projects without a config of their own a target that uses the parent config. |
-| `fromTargets` | `true` | Give projects without a config file a target when an existing Jest or Vitest target names a config elsewhere. |
 
 Executor options (set them in `targetDefaults` or `project.json`): `args`
 (extra Jest CLI arguments, for example `["--ci"]`), `vitestOptions` (extra

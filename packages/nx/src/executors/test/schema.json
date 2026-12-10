@@ -9,13 +9,18 @@
       "type": "string",
       "enum": [
         "jest",
-        "vitest"
+        "vitest",
+        "angular"
       ],
-      "description": "Test runner used by this project."
+      "description": "Test runner used by this project. `angular` runs the project's own Angular unit-test target (see `target`)."
     },
     "config": {
       "type": "string",
       "description": "Runner config file, relative to the project root."
+    },
+    "target": {
+      "type": "string",
+      "description": "With runner `angular`: the project's `@nx/angular:unit-test` or `@angular/build:unit-test` target to run with `include` set to the selected spec files."
     },
     "base": {
       "type": "string",

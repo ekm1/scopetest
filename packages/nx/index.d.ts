@@ -5,24 +5,11 @@ export interface ScopetestNxPluginOptions {
   targetName?: string;
   /** Also infer a target for a config file at the workspace root. Default: false. */
   includeWorkspaceRoot?: boolean;
-  /**
-   * Give projects nested under a config's directory that have a project.json
-   * but no config of their own a target that runs their tests through the
-   * parent config. Default: true.
-   */
-  nestedProjects?: boolean;
-  /**
-   * Give projects without a config file of their own a target when an
-   * existing @nx/jest:jest or @nx/vite:test target names a config elsewhere,
-   * such as `"jestConfig": "package.json"`. Default: true.
-   */
-  fromTargets?: boolean;
-  /**
-   * Give workspace packages without a config file a target when their
-   * package.json `test` script is a plain `vitest` or `jest` command. Default: true.
-   */
-  fromScripts?: boolean;
-  /** dependsOn for the inferred target, e.g. ["build"]. */
+  /** Globs of test files that always run when their project runs, e.g. type tests compiled from strings. */
+  alwaysRun?: string[];
+  /** Add project dependencies from scopetest's graph. Default: true. */
+  dependencies?: boolean;
+  /** dependsOn for the inferred target. Default: that of the project's existing test target. */
   dependsOn?: Array<string | Record<string, unknown>>;
 }
 
