@@ -721,9 +721,23 @@ fn load_graph(
     no_cache: bool,
     verbose: bool,
     timings: bool,
-) -> Result<(DependencyGraph, HashSet<PathBuf>)> {
+) -> Result<(DependencyGraph, DeletedDependents)> {
     let builder = GraphBuilder::new(root.to_path_buf(), config.clone());
     load_graph_with_builder(&builder, config, cache, no_cache, verbose, timings)
+}
+
+/// Dependents of each file deleted since the cached graph was written.
+type DeletedDependents = HashMap<PathBuf, HashSet<PathBuf>>;
+
+/// Dependents of the deleted files the change set names (`--files` lists a
+/// deleted file as modified, so every path in it counts).
+fn deleted_dependents_in(changes: &ChangeSet, by_file: &DeletedDependents) -> HashSet<PathBuf> {
+    let paths: Vec<PathBuf> = changes
+        .all_changed()
+        .into_iter()
+        .chain(changes.all_deleted_or_renamed_old())
+        .collect();
+    scopetest::builder::deleted_dependents_among(by_file, &paths)
 }
 
 fn load_graph_with_builder(
@@ -733,7 +747,7 @@ fn load_graph_with_builder(
     no_cache: bool,
     verbose: bool,
     timings: bool,
-) -> Result<(DependencyGraph, HashSet<PathBuf>)> {
+) -> Result<(DependencyGraph, DeletedDependents)> {
     let start = Instant::now();
     let expected_hash = builder.config_and_tsconfig_hash();
 
@@ -769,7 +783,7 @@ fn load_graph_with_builder(
                 if timings {
                     eprintln!("[timing] load_graph (cached): {:.2?}", start.elapsed());
                 }
-                return Ok((g, update.deleted_dependents));
+                return Ok((g, update.deleted_dependents_by_file));
             }
             Ok(None) => {
                 if verbose {
@@ -814,7 +828,7 @@ fn load_graph_with_builder(
         if timings {
             eprintln!("[timing] load_graph (build): {:.2?}", start.elapsed());
         }
-        Ok((g, HashSet::new()))
+        Ok((g, DeletedDependents::new()))
     } else {
         if verbose {
             eprintln!("Cache disabled, building dependency graph...");
@@ -833,7 +847,7 @@ fn load_graph_with_builder(
                 start.elapsed()
             );
         }
-        Ok((g, HashSet::new()))
+        Ok((g, DeletedDependents::new()))
     }
 }
 
@@ -1146,7 +1160,7 @@ fn prepare_affected(args: &AffectedArgs) -> Result<PreparedAffected> {
         );
     }
 
-    let mut extra_affected_files = deleted_dependents;
+    let mut extra_affected_files = deleted_dependents_in(&changes, &deleted_dependents);
     extra_affected_files.extend(invalidation.extra_affected_files);
 
     let use_symbol_level = config.symbol_level || args.symbol_level;
@@ -2019,7 +2033,7 @@ fn evaluate_why(args: &WhyArgs) -> Result<EvaluatedWhy> {
     let mut extra: Vec<PathBuf> = invalidation
         .extra_affected_files
         .into_iter()
-        .chain(deleted_dependents)
+        .chain(deleted_dependents_in(&changes, &deleted_dependents))
         .collect();
     extra.sort();
     seeded.modified.extend(extra);
@@ -3148,7 +3162,7 @@ mod tests {
         fs::remove_file(root.join("src/leaf.ts")).unwrap();
         let (g2, del2) = load_graph(&root, &config, &cache, false, false, false).unwrap();
         assert_eq!(g2.file_count(), 2);
-        assert!(del2.contains(Path::new("src/leaf.spec.ts")));
+        assert!(del2[Path::new("src/leaf.ts")].contains(Path::new("src/leaf.spec.ts")));
 
         // Changing config (e.g., expand_barrels = false) triggers ConfigMismatch rebuild
         let mut config2 = config.clone();
@@ -3546,6 +3560,72 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn test_cache_from_another_commit_counts_only_deletions_in_the_diff() {
+        let repo = init_git_repo();
+        let root = std::fs::canonicalize(repo.path()).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.ts"), "export const a = 1;").unwrap();
+        fs::write(
+            root.join("src/a.spec.ts"),
+            "import { a } from './a'; export const t = a;",
+        )
+        .unwrap();
+        fs::write(root.join("src/b.ts"), "export const b = 1;").unwrap();
+        fs::write(
+            root.join("src/b.spec.ts"),
+            "import { b } from './b'; export const t = b;",
+        )
+        .unwrap();
+        git_cmd(&root, &["add", "."]);
+        git_cmd(&root, &["commit", "-m", "one"]);
+
+        let why = |test: &str| {
+            evaluate_why(&WhyArgs {
+                test: PathBuf::from(test),
+                base: Some("HEAD~1".to_string()),
+                since: None,
+                staged: false,
+                root: Some(root.clone()),
+                no_cache: false,
+                no_barrel_expand: false,
+                ignore_type_imports: false,
+                coverage_map: None,
+                all: false,
+                format: "json".to_string(),
+            })
+            .unwrap()
+            .result
+        };
+        // Write the cache at the first commit.
+        fs::write(root.join("src/c.ts"), "export const c = 1;").unwrap();
+        git_cmd(&root, &["add", "."]);
+        git_cmd(&root, &["commit", "-m", "two"]);
+        why("src/a.spec.ts");
+
+        // Two commits later, as after a checkout: b.ts was deleted in between.
+        fs::remove_file(root.join("src/b.ts")).unwrap();
+        fs::write(root.join("src/b.spec.ts"), "export const t = 1;").unwrap();
+        git_cmd(&root, &["add", "-A"]);
+        git_cmd(&root, &["commit", "-m", "drop b"]);
+        fs::write(root.join("src/a.ts"), "export const a = 2;").unwrap();
+        git_cmd(&root, &["add", "-A"]);
+        git_cmd(&root, &["commit", "-m", "change a"]);
+
+        assert_eq!(
+            why("src/b.spec.ts"),
+            WhyResult::NotAffected,
+            "b.ts is not deleted in HEAD~1..HEAD"
+        );
+        assert!(matches!(why("src/a.spec.ts"), WhyResult::Affected(_)));
+
+        // A deletion in the diff still marks its dependents.
+        fs::remove_file(root.join("src/a.ts")).unwrap();
+        git_cmd(&root, &["add", "-A"]);
+        git_cmd(&root, &["commit", "-m", "drop a"]);
+        assert!(matches!(why("src/a.spec.ts"), WhyResult::Affected(_)));
     }
 
     #[test]

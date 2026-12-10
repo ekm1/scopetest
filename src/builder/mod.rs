@@ -27,8 +27,28 @@ pub enum BuildError {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct IncrementalUpdate {
     pub updated_count: usize,
+    /// Every file that depends on a file deleted since the cache was written.
     pub deleted_dependents: HashSet<PathBuf>,
+    /// The same, per deleted file. A cache written at another commit sees the
+    /// checkout's deletions here, so callers comparing against a base keep
+    /// only the files their change set deletes.
+    pub deleted_dependents_by_file: HashMap<PathBuf, HashSet<PathBuf>>,
     pub metadata_refreshed: bool,
+}
+
+/// Dependents of the deleted files among `changed`. A cached graph may have
+/// been written at another commit, so its incremental update also reports the
+/// deletions a checkout made; only those in the change set being tested count.
+pub fn deleted_dependents_among<'a>(
+    by_file: &HashMap<PathBuf, HashSet<PathBuf>>,
+    changed: impl IntoIterator<Item = &'a PathBuf>,
+) -> HashSet<PathBuf> {
+    changed
+        .into_iter()
+        .filter_map(|path| by_file.get(&DependencyGraph::normalize_rel_path(path)))
+        .flatten()
+        .cloned()
+        .collect()
 }
 
 struct ParsedEntry {
@@ -488,6 +508,7 @@ impl GraphBuilder {
             return IncrementalUpdate {
                 updated_count,
                 deleted_dependents: HashSet::new(),
+                deleted_dependents_by_file: HashMap::new(),
                 metadata_refreshed,
             };
         }
@@ -526,6 +547,33 @@ impl GraphBuilder {
             .filter(|id| !deleted_id_set.contains(id))
             .filter_map(|id| graph_ref.get_file_path(id).map(Path::to_path_buf))
             .collect();
+
+        let mut deleted_dependents_by_file: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+        for del_path in &deleted_files {
+            let Some(id) = graph_ref.get_file_id_relative(&self.root, del_path) else {
+                continue;
+            };
+            let mut seeds = vec![id];
+            let importers = self.collect_barrel_importers_for(
+                graph_ref,
+                &[],
+                std::slice::from_ref(del_path),
+                |imp| live_file_filter(graph_ref, imp, &deleted_set),
+            );
+            seeds.extend(
+                importers
+                    .iter()
+                    .filter_map(|imp| graph_ref.get_file_id_relative(&self.root, imp)),
+            );
+            let dependents = graph_ref
+                .get_transitive_dependents(&seeds)
+                .into_iter()
+                .filter(|id| !deleted_id_set.contains(id))
+                .filter_map(|id| graph_ref.get_file_path(id).map(Path::to_path_buf))
+                .collect();
+            deleted_dependents_by_file
+                .insert(DependencyGraph::normalize_rel_path(del_path), dependents);
+        }
 
         // Collect direct dependents of deleted files before removal so re-parsing records their
         // broken imports in `graph.unresolved_imports()`.
@@ -652,6 +700,7 @@ impl GraphBuilder {
         IncrementalUpdate {
             updated_count,
             deleted_dependents,
+            deleted_dependents_by_file,
             metadata_refreshed,
         }
     }

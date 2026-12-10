@@ -103,7 +103,7 @@ fn load_graph_with_builder(
     config: &Config,
     cache: &CacheManager,
     no_cache: bool,
-) -> napi::Result<(DependencyGraph, HashSet<PathBuf>)> {
+) -> napi::Result<(DependencyGraph, HashMap<PathBuf, HashSet<PathBuf>>)> {
     let expected_hash = builder.config_and_tsconfig_hash();
 
     if !no_cache && config.cache_enabled {
@@ -117,19 +117,19 @@ fn load_graph_with_builder(
             {
                 let _ = cache.save(&graph);
             }
-            return Ok((graph, update.deleted_dependents));
+            return Ok((graph, update.deleted_dependents_by_file));
         }
 
         let graph = builder
             .build()
             .map_err(|e| napi::Error::from_reason(e.to_string()))?;
         let _ = cache.save(&graph);
-        Ok((graph, HashSet::new()))
+        Ok((graph, HashMap::new()))
     } else {
         let graph = builder
             .build()
             .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-        Ok((graph, HashSet::new()))
+        Ok((graph, HashMap::new()))
     }
 }
 
@@ -307,7 +307,14 @@ pub fn find_affected(options: JsFindAffectedOptions) -> napi::Result<JsAffectedR
         effective_base_ref.as_deref(),
     );
 
-    let mut extra_affected_files = deleted_dependents;
+    // Only deletions in this change set: the cache may come from another commit.
+    let changed_paths: Vec<PathBuf> = changes
+        .all_changed()
+        .into_iter()
+        .chain(changes.all_deleted_or_renamed_old())
+        .collect();
+    let mut extra_affected_files =
+        scopetest::builder::deleted_dependents_among(&deleted_dependents, &changed_paths);
     extra_affected_files.extend(invalidation.extra_affected_files);
 
     let changed_symbols = if use_symbol_level
