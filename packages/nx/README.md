@@ -187,6 +187,29 @@ extra dependencies add.
 | Redwood (`redwoodjs/redwood`) | Jest, Vitest | 2883 | 2876 | 0% |
 | ngxtension (`ngxtension/ngxtension-platform`) | Jest | 32 | 32 | 0% |
 
+Measured later, after a scopetest fix that matters for this replay: a cached
+graph from another commit no longer counts that checkout's deletions as
+changes. That bug only ever added tests, so the rows above overstate what the
+plugin runs.
+
+| Workspace | Runner | Spec files run by `nx affected -t test` | With this plugin | Fewer |
+|---|---|---|---|---|
+| SAP Fundamental NGX (`SAP/fundamental-ngx`) | Jest | 14091 | 850 | 94% |
+| Ghostfolio (`ghostfolio/ghostfolio`) | Jest | 2569 | 1264 | 51% |
+| RxAngular (`rx-angular/rx-angular`) | Angular unit-test, Vitest | 1669 | 832 | 50% |
+| NgRx (`ngrx/platform`) | Vitest | 3321 | 1897 | 43% |
+| NGXS (`ngxs/store`) | Jest | 2426 | 1722 | 29% |
+| Angular Three (`angular-threejs/angular-three`) | Vitest | 452 | 387 | 14% |
+| TanStack Router (`TanStack/router`) | Vitest | 8980 | 7815 | 13% |
+
+Most of TanStack Router's recent commits bump dependencies or versions, so
+every test runs either way. On its other commits, the plugin's extra
+dependencies brought in `react-router` and `router-core` tests on 5 commits
+that Nx left out. NgRx's `.nxignore` excludes `*.spec.ts`, so a commit that
+only changes specs marks no project affected in Nx, and a plugin cannot change
+that. A change to the root `package.json` `scripts` makes scopetest run every
+test (one NgRx commit, where Nx ran none).
+
 The gain depends on project size and on what the commits change. ngxtension
 already has one Nx project per utility, often with a single spec file, so Nx
 alone is exact. angular-eslint's rule tests each import most of the rule
